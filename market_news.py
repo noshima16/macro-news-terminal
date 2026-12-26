@@ -190,6 +190,13 @@ ECO_REFRESH_SECONDS = 1800    # background refresh cadence once we have data
 ECO_RETRY_SECONDS = 180       # faster retry until the FIRST good pull lands
 _eco_cache = {"fetched": 0.0, "events": []}
 
+# --- Earnings calendar ----------------------------------------------------
+EARN_NASDAQ_URL = "https://api.nasdaq.com/api/calendar/earnings?date="
+EARN_FINNHUB_URL = "https://finnhub.io/api/v1/calendar/earnings"
+EARN_REFRESH_SECONDS = 3 * 3600
+EARN_RETRY_SECONDS = 15 * 60
+_earnings = {"rows": [], "fetched": 0.0}
+
 # --- AI article summaries (Google Gemini, free tier) ---------------------
 # Set GEMINI_API_KEY (from https://aistudio.google.com/apikey) to enable.
 # Free, no card required. Without a key the feature degrades gracefully.
@@ -558,7 +565,9 @@ def fetch_quote(symbol, label):
     prev = m.get("chartPreviousClose") or m.get("previousClose")
     chg = (price - prev) / prev * 100 if price and prev else 0.0
     return {"symbol": symbol, "label": label,
-            "price": round(price, 2) if price else None,
+            # Small numbers (exchange rates, penny stocks) need more decimals.
+            "price": round(price, 2 if price >= 10 else 6) if price else None,
+            "currency": m.get("currency"),
             "change": round(chg, 2),
             "state": m.get("marketState")}
 
@@ -799,6 +808,101 @@ def eco_refresher():
         except Exception:
             delay = ECO_RETRY_SECONDS
         time.sleep(delay + random.uniform(0, 45))
+
+
+# --------------------------------------------------------------------------
+# Earnings calendar: which companies report soon, and what analysts expect.
+# Nasdaq's public calendar needs no key and includes company size; Finnhub
+# (optional free key) is the fallback, since Nasdaq may refuse cloud servers.
+# --------------------------------------------------------------------------
+def _money(value):
+    """'$1.23' -> 1.23, '($0.45)' -> -0.45, '' or 'N/A' -> None."""
+    s = str(value if value is not None else "").replace("$", "").replace(",", "").strip()
+    if s.startswith("(") and s.endswith(")"):
+        s = "-" + s[1:-1]
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _size(amount, large, medium):
+    return "" if not amount else "Large" if amount >= large else "Medium" if amount >= medium else "Small"
+
+
+def _earnings_row(symbol, name, date, when, size, rank, est, last, actual):
+    symbol = str(symbol or "").strip().upper().replace("/", "-").replace(".", "-")
+    if not SYMBOL_RE.match(symbol):
+        return None
+    return {"symbol": symbol, "name": clean_text(name) or symbol, "date": date, "when": when,
+            "size": size, "rank": rank or 0, "est": est, "last": last, "actual": actual}
+
+
+def _earnings_nasdaq(days):
+    when = {"time-pre-market": "before", "time-after-hours": "after"}
+    rows = []
+    for day in days:
+        req = urllib.request.Request(EARN_NASDAQ_URL + day, headers={
+            "User-Agent": USER_AGENT, "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "en-US,en;q=0.9"})
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT, context=SSL_CTX) as resp:
+            data = json.load(resp).get("data") or {}
+        for r in data.get("rows") or []:
+            cap = _money(r.get("marketCap"))
+            rows.append(_earnings_row(
+                r.get("symbol"), r.get("name"), day, when.get(r.get("time"), ""),
+                _size(cap, 10e9, 2e9), cap, _money(r.get("epsForecast")),
+                _money(r.get("lastYearEPS")), _money(r.get("eps"))))
+    return rows
+
+
+def _earnings_finnhub(days):
+    if not FINNHUB_API_KEY:
+        return []
+    url = (f"{EARN_FINNHUB_URL}?from={days[0]}&to={days[-1]}"
+           f"&token={urllib.parse.quote(FINNHUB_API_KEY)}")
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT, context=SSL_CTX) as resp:
+        data = json.load(resp).get("earningsCalendar") or []
+    names = dict(MOVERS_UNIVERSE)
+    when = {"bmo": "before", "amc": "after"}
+    # Finnhub gives no company value here, so size goes by expected quarterly sales.
+    return [_earnings_row(r.get("symbol"), names.get(r.get("symbol")), r.get("date"),
+                          when.get(r.get("hour"), ""),
+                          _size(r.get("revenueEstimate"), 2.5e9, 5e8), r.get("revenueEstimate"),
+                          r.get("epsEstimate"), None, r.get("epsActual"))
+            for r in data if r.get("date") in days]
+
+
+def refresh_earnings():
+    """Load the last weekday plus the next seven. False if every source failed."""
+    today = et_now().date()
+    span = [today + timedelta(days=n) for n in range(-3, 12)]
+    weekdays = [d for d in span if d.weekday() < 5]
+    past = [d for d in weekdays if d < today][-1:]
+    days = [d.isoformat() for d in past + [d for d in weekdays if d >= today][:7]]
+    for source in (_earnings_nasdaq, _earnings_finnhub):
+        try:
+            rows = [r for r in source(days) if r]
+        except Exception as e:
+            print(f"{source.__name__} error: {type(e).__name__}")
+            continue
+        if rows:
+            rows.sort(key=lambda r: (r["date"], -r["rank"]))
+            with _lock:
+                _earnings.update(rows=rows, fetched=time.time())
+            return True
+    return False
+
+
+def earnings_refresher():
+    while True:
+        try:
+            ok = refresh_earnings()
+        except Exception as e:
+            print("earnings error:", e)
+            ok = False
+        time.sleep((EARN_REFRESH_SECONDS if ok else EARN_RETRY_SECONDS) + random.uniform(0, 45))
 
 
 # --------------------------------------------------------------------------
@@ -1575,6 +1679,10 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(200, json.dumps({"events": [], "error":
                     "Economic calendar temporarily unavailable."}))
+        elif self.path.startswith("/api/earnings"):
+            with _lock:
+                rows = _earnings["rows"]
+            self._send(200, json.dumps({"rows": rows}))
         elif self.path.startswith("/api/digest"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             self._send(200, json.dumps(digest_response(qs.get("key", [""])[0])))
@@ -1672,7 +1780,7 @@ PAGE = r"""<!DOCTYPE html>
   .col{max-width:820px;margin:0 auto;padding:22px 18px 60px}
 
   /* --- next up --- */
-  .next{display:grid;grid-template-columns:1fr 1fr;gap:4px 28px;padding:11px 18px 13px;
+  .next{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:4px 28px;padding:11px 18px 13px;
     background:var(--panel);border-bottom:1px solid var(--border);font-size:13px}
   .next h2{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 5px;display:flex;gap:10px}
   .next h2 button,.link{background:none;border:0;padding:0;color:var(--accent);font-size:12px}
@@ -1787,6 +1895,34 @@ PAGE = r"""<!DOCTYPE html>
   .econm{flex:1;min-width:0} .econm .ecoc{color:var(--cyan);font-size:12px}
   .ecovals{display:flex;gap:12px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 
+  /* --- earnings + portfolio --- */
+  .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+  .ev .c{white-space:nowrap}
+  .lead{font-size:16px;line-height:1.5;margin:0 0 16px}
+  .gap{margin-top:16px}
+  .earnrow{display:grid;grid-template-columns:92px 62px minmax(0,1fr) auto;gap:12px;align-items:center;
+    padding:8px 0;border-bottom:1px solid #1c2330;font-size:13.5px}
+  .earnrow .tk{justify-self:start} .ew{color:var(--muted);font-size:12.5px}
+  .en small{color:var(--muted);margin-left:5px} .ev2{color:var(--muted);font-size:12.5px;font-variant-numeric:tabular-nums}
+  .ev2 b{color:var(--text);font-weight:600;margin-right:8px} .ev2 b.up{color:var(--up)} .ev2 b.down{color:var(--down)}
+  .col.wide{max-width:1020px} .col.wide h3{font-size:15px;margin:28px 0 8px;font-weight:650}
+  .nums.three{grid-template-columns:repeat(3,1fr)}
+  .nums.three div{background:var(--panel);padding:12px 14px;font-size:12.5px;color:var(--muted)}
+  .nums.three b{font-size:20px} .nums b.up{color:var(--up)} .nums b.down{color:var(--down)}
+  .pfform{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap;margin:18px 0 4px}
+  .pfform label{display:flex;flex-direction:column;gap:4px;font-size:12.5px;color:var(--muted)}
+  .pfform input{width:165px;background:var(--panel);border:1px solid var(--border);border-radius:7px;padding:8px 10px;color:var(--text)}
+  .pfform input::placeholder{color:#6d778c}
+  .go{background:var(--accent);color:#0e121a;font-weight:650;border:0;border-radius:7px;padding:9px 16px}
+  .pfmsg{min-height:22px;font-size:13px;color:var(--soft);margin-bottom:6px}
+  table.pf th{font-size:12px;font-weight:500;color:var(--muted);text-align:right;padding:6px 10px;border-bottom:1px solid var(--border)}
+  table.pf td{text-align:right;padding:9px 10px} table.pf tr{cursor:default}
+  table.pf th:first-child,table.pf td:first-child{text-align:left}
+  table.pf small{display:block;font-size:11.5px;color:var(--muted)} table.pf small.m{display:none}
+  .act{white-space:nowrap} .act .link{margin-left:8px}
+  .bar{display:inline-block;width:54px;height:6px;border-radius:3px;background:var(--panel2);margin-right:7px;vertical-align:middle;overflow:hidden}
+  .bar i{display:block;height:100%;background:var(--accent)}
+
   /* --- pop-up --- */
   .modal{position:fixed;inset:0;background:rgba(6,9,14,.7);display:flex;align-items:center;justify-content:center;z-index:50;padding:18px}
   .modal-card{background:var(--panel);border:1px solid var(--border);border-radius:12px;max-width:600px;
@@ -1826,7 +1962,16 @@ PAGE = r"""<!DOCTYPE html>
     .strip{order:5;flex:1 0 100%}
     #cmd{flex:1;width:auto;min-width:0;font-size:16px}
     .next{grid-template-columns:1fr;padding:10px 14px;gap:10px}
-    #releases .ev:nth-child(n+3){display:none}
+    #releases .ev:nth-child(n+3),#earnstrip .ev:nth-child(n+3){display:none}
+    .earnrow{grid-template-columns:auto minmax(0,1fr) auto;gap:4px 10px} .ew{grid-column:3;grid-row:1}
+    .earnrow .tk{grid-column:1;grid-row:1} .en{grid-column:2;grid-row:1} .ev2{grid-column:1 / -1}
+    .pfform label{flex:1 1 40%} .pfform input{width:100%;font-size:16px} .go{flex:1 1 100%}
+    .nums.three b{font-size:15px} .nums.three div{padding:10px}
+    table.pf .h{display:none} table.pf small.m{display:block}
+    table.pf thead,table.pf tbody{display:block}
+    table.pf tr{display:grid;grid-template-columns:1.1fr .85fr 1.2fr 1.25fr;border-bottom:1px solid #1c2330;padding:7px 0}
+    table.pf th,table.pf td{padding:3px 2px;border:0;min-width:0;font-size:12.5px} table.pf th:last-child{display:none}
+    table.pf .act{grid-column:1 / -1} .act .link{padding:5px 4px;font-size:13px}
     .views{padding:2px 6px 0} .filters{padding:8px 14px;gap:6px;flex-wrap:nowrap;overflow-x:auto}
     #q{width:150px;flex:none}
     .rowhead{display:none}
@@ -1853,11 +1998,13 @@ PAGE = r"""<!DOCTYPE html>
   <button class="nav" data-page="feed" onclick="openFeed()">Feed</button>
   <button class="nav" data-page="digest" onclick="openDigest()">Daily Digest <span class="dot hidden" id="dgdot" title="New digest"></span></button>
   <div class="navh">Markets</div>
+  <button class="nav" data-page="portfolio" onclick="openPortfolio()">Portfolio</button>
   <button class="nav" data-page="markets" onclick="showPage('markets')">Charts</button>
   <button class="nav" data-page="movers" onclick="showMovers()">Movers</button>
   <button class="nav" data-page="world" onclick="showGlobal()">World Indices</button>
   <div class="navh">Calendar</div>
   <button class="nav" data-page="calendar" onclick="showEco()">Events</button>
+  <button class="nav" data-page="earnings" onclick="openEarnings()">Earnings</button>
   <div class="bottom"><button class="nav" onclick="showHelp()">Help</button></div>
 </nav>
 
@@ -1875,6 +2022,8 @@ PAGE = r"""<!DOCTYPE html>
     <div class="next">
       <div><h2><span id="nexth">Next up</span><button onclick="showEco()">Full calendar</button></h2>
         <div id="releases"></div></div>
+      <div><h2>Earnings<button onclick="openEarnings()">See all</button></h2>
+        <div id="earnstrip"></div></div>
       <div><h2>Today in one line<button onclick="openDigest()">Read the digest</button></h2>
         <div class="one" id="bias"></div></div>
     </div>
@@ -1916,6 +2065,18 @@ PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
   </section>
+
+  <section class="page" id="page-portfolio"><div class="scroll"><div class="col wide">
+    <div id="pf-top"></div>
+    <form class="pfform" id="pf-form" onsubmit="savePosition(event)">
+      <label>Stock<input id="pf-s" placeholder="NVDA" autocomplete="off" autocapitalize="characters" required></label>
+      <label>How many shares<input id="pf-n" inputmode="decimal" placeholder="10" autocomplete="off" required></label>
+      <label>Price you paid (optional)<input id="pf-c" inputmode="decimal" placeholder="120.50" autocomplete="off"></label>
+      <button class="go" id="pf-go">Add stock</button>
+    </form>
+    <div id="pf-msg" class="pfmsg" role="status"></div>
+    <div id="pf-body"></div>
+  </div></div></section>
 
   <section class="page" id="page-screen"><div class="scroll"><div class="col" id="screen"></div></div></section>
 </div>
@@ -1963,12 +2124,15 @@ function renderSummary(text){
 /* ---------------- pages ---------------- */
 let PAGE_NOW = '';
 const TITLES = {feed:'Feed', digest:'Daily Digest', markets:'Charts', movers:'Movers',
-  world:'World Indices', calendar:'Events'};
+  world:'World Indices', calendar:'Events',
+  portfolio:'Portfolio', earnings:'Earnings'};
 function showPage(name){
   PAGE_NOW = name;
   const el = document.getElementById('page-'+name) || document.getElementById('page-screen');
   document.querySelectorAll('.page').forEach(p=>p.classList.toggle('on', p===el));
   document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('on', n.dataset.page===name));
+  const nav = document.querySelector('.nav.on');
+  if(nav) nav.scrollIntoView({block:'nearest', inline:'center'});    // phone menu scrolls sideways
   document.getElementById('ptitle').textContent = TITLES[name];
   if(name==='markets'){ drawChart(); renderMini(); }
 }
@@ -2300,6 +2464,197 @@ function checkAlerts(){
   if(changed) saveAlarms();
 }
 
+/* ---------------- earnings ---------------- */
+let EARN = [], EARN_SHOW = 'big';
+async function loadEarnings(){
+  try{ EARN = (await (await fetch('/api/earnings')).json()).rows || []; }catch(e){}
+  renderEarnStrip();
+  if(PAGE_NOW==='earnings') renderEarnings();
+  if(PAGE_NOW==='portfolio') renderPortfolio();
+}
+/* Today's date in New York as 2026-01-31, to match the calendar's dates. */
+function etDate(plus){ return new Intl.DateTimeFormat('en-CA',{timeZone:'America/New_York',year:'numeric',
+  month:'2-digit',day:'2-digit'}).format(new Date(Date.now()+(plus||0)*864e5)); }
+function dayName(iso){
+  if(iso===etDate()) return 'Today';
+  if(iso===etDate(1)) return 'Tomorrow';
+  const [y,m,d] = iso.split('-').map(Number);
+  return new Date(y,m-1,d).toLocaleDateString([], {weekday:'long', month:'short', day:'numeric'});
+}
+const WHEN = {before:'Before open', after:'After close'};
+function eps(v){ return v==null ? '—' : (v<0?'−$':'$')+Math.abs(v).toFixed(2); }
+function mySymbols(){ return new Set(PF.map(p=>p.s).concat(WATCH)); }
+function comingEarnings(){ return EARN.filter(r=>r.date>=etDate() && r.actual==null); }
+function renderEarnStrip(){
+  const big = comingEarnings().filter(r=>r.size==='Large');
+  document.getElementById('earnstrip').innerHTML = big.slice(0,3).map(r=>
+    `<div class="ev"><time>${esc(dayName(r.date).split(',')[0])}</time><button class="tk" onclick="loadChart('${escA(r.symbol)}')">${esc(r.symbol)}</button>
+      <span class="cut">${esc(r.name)}</span><span class="c">${r.est!=null?'expected '+eps(r.est):''}</span></div>`).join('')
+    || `<div class="one">${EARN.length ? 'No big companies report in the next few days.' : 'Earnings list not available right now.'}</div>`;
+}
+function openEarnings(){ showPage('earnings'); renderEarnings(); }
+function renderEarnings(){
+  const mine = mySymbols();
+  const rows = EARN.filter(r=> EARN_SHOW==='all' || (EARN_SHOW==='mine' ? mine.has(r.symbol) : r.size==='Large'));
+  const tab = (id,label)=>`<button class="chipbtn ${EARN_SHOW===id?'cur':''}" onclick="EARN_SHOW='${id}';renderEarnings()">${label}</button>`;
+  let html = `<p class="lead">Companies telling investors how much money they made. Stocks often jump or drop right after.</p>
+    <div class="older">${tab('big','Big companies')}${tab('mine','My stocks')}${tab('all','All')}</div>`;
+  if(!EARN.length) html += `<div class="errmsg gap">The earnings list isn't available right now. If this keeps happening, a free FINNHUB_API_KEY should fix it.</div>`;
+  else if(!rows.length) html += `<div class="empty">${EARN_SHOW==='mine' ? 'None of the stocks in your portfolio or watchlist report in the next few days.' : 'No big companies report in the next few days.'}</div>`;
+  let day = null;
+  rows.forEach(r=>{
+    if(r.date!==day){ day = r.date; html += `<div class="ecoday">${esc(dayName(day))}</div>`; }
+    const beat = r.actual!=null && r.est!=null ? (r.actual>r.est ? '<b class="up">Better than expected</b>'
+      : r.actual<r.est ? '<b class="down">Worse than expected</b>' : 'As expected') : '';
+    html += `<div class="earnrow"><span class="ew">${WHEN[r.when]||'Time not set'}</span>
+      <button class="tk" onclick="loadChart('${escA(r.symbol)}')">${esc(r.symbol)}</button>
+      <span class="en">${esc(r.name)}${r.size?` <small>${r.size}</small>`:''}</span>
+      <span class="ev2">${r.actual!=null?`Actual <b>${eps(r.actual)}</b> `:''}Expected <b>${eps(r.est)}</b>${r.last!=null?` Last year <b>${eps(r.last)}</b>`:''} ${beat}</span></div>`;
+  });
+  html += `<p class="note">The dollar amounts are profit per share: the company's profit divided by its number of shares. Dates can change.</p>`;
+  document.getElementById('screen').innerHTML = html;
+}
+
+/* ---------------- portfolio (saved only in this browser) ---------------- */
+const PF_KEY = 'mt_portfolio';
+let PF = [];                 // [{s: symbol, n: shares, c: price paid or null}]
+try{ PF = JSON.parse(localStorage.getItem(PF_KEY)||'[]'); }catch(e){}
+let PQ = {}, PFNEWS = [], PF_LOADED = false;
+const PF_SYM = /^[A-Z0-9^.=\-]{1,12}$/;
+const savePF = ()=>localStorage.setItem(PF_KEY, JSON.stringify(PF));
+function usd(v){ return (v<0?'−':'')+Math.abs(v).toLocaleString('en-US',{style:'currency',currency:'USD'}); }
+function signed(v){ return (v>0?'+':'')+usd(v); }
+function pct(v){ return (v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2)+'%'; }
+
+async function fetchQuotes(syms){
+  const out = {};
+  for(let i=0; i<syms.length; i+=20){       // the server takes 20 at a time
+    const r = await fetch('/api/quotes?symbols='+encodeURIComponent(syms.slice(i,i+20).join(',')));
+    ((await r.json()).quotes||[]).forEach(q=>{ out[q.symbol] = q; });
+  }
+  return out;
+}
+/* Some exchanges quote in cents or pence (GBp), not whole units. */
+const SUBUNIT = {GBp:'GBP', GBX:'GBP', ZAc:'ZAR', ILA:'ILS'};
+function fxSymbol(cur){ return (SUBUNIT[cur]||cur)+'USD=X'; }
+function toUSD(cur){
+  if(!cur || cur==='USD') return 1;
+  const q = PQ[fxSymbol(cur)];
+  return q && q.price ? q.price/(SUBUNIT[cur]?100:1) : null;
+}
+async function loadPortfolio(){
+  if(PF.length){
+    try{
+      const got = await fetchQuotes(PF.map(p=>p.s));
+      const fx = [...new Set(Object.values(got).map(q=>q.currency).filter(c=>c && c!=='USD').map(fxSymbol))];
+      Object.assign(PQ, got, fx.length ? await fetchQuotes(fx) : {});
+    }catch(e){}
+  }
+  PF_LOADED = true;
+  if(PAGE_NOW==='portfolio') renderPortfolio();
+}
+function openPortfolio(){ showPage('portfolio'); renderPortfolio(); loadPortfolio(); }
+
+async function savePosition(ev){
+  ev.preventDefault();
+  const val = id=>document.getElementById(id).value.trim();
+  const msg = t=>{ document.getElementById('pf-msg').textContent = t; };
+  const num = t=>Number(t.replace(/[$,\s]/g,''));
+  let s = val('pf-s').toUpperCase().replace(/^\$/,''); s = ALIASES[s] || s;
+  const n = num(val('pf-n')), c = val('pf-c') ? num(val('pf-c')) : null;
+  if(!PF_SYM.test(s)) return msg('Please type a stock symbol, like NVDA.');
+  if(!(n>0)) return msg('Shares must be a number above 0.');
+  if(c!==null && !(c>=0)) return msg('The price you paid must be a number.');
+  msg('Checking '+s+'…');
+  let q;
+  try{ q = (await fetchQuotes([s]))[s]; }catch(e){ return msg('Could not check the price. Try again in a moment.'); }
+  if(!q || q.price==null) return msg(`I couldn't find a price for "${s}". Check the symbol (Nvidia is NVDA).`);
+  const old = PF.find(p=>p.s===s);
+  if(old) Object.assign(old, {n, c}); else PF.push({s, n, c});
+  savePF();
+  document.getElementById('pf-form').reset();
+  document.getElementById('pf-go').textContent = 'Add stock';
+  msg(old ? s+' updated.' : s+' added.');
+  loadPortfolio();
+}
+function editPosition(s){
+  const p = PF.find(x=>x.s===s); if(!p) return;
+  document.getElementById('pf-s').value = p.s;
+  document.getElementById('pf-n').value = p.n;
+  document.getElementById('pf-c').value = p.c==null ? '' : p.c;
+  document.getElementById('pf-go').textContent = 'Save change';
+  document.getElementById('pf-n').focus();
+}
+function removePosition(s){
+  if(!confirm('Remove '+s+' from your portfolio?')) return;
+  PF = PF.filter(p=>p.s!==s); savePF(); renderPortfolio();
+}
+
+function portfolioRows(){
+  const rows = PF.map(p=>{
+    const q = PQ[p.s], fx = q ? toUSD(q.currency) : null;
+    if(!q || q.price==null || fx==null) return {...p, ok:false};
+    const value = p.n*q.price*fx, cost = p.c==null ? null : p.n*p.c*fx;
+    return {...p, ok:true, price:q.price, cur:q.currency||'USD', chg:q.change, value,
+      day: value - value/(1+q.change/100), cost, gain: cost==null ? null : value-cost};
+  });
+  const total = rows.reduce((a,r)=>a+(r.value||0),0);
+  rows.forEach(r=>{ r.weight = r.ok && total ? r.value/total*100 : 0; });
+  return rows.sort((a,b)=>(b.value||0)-(a.value||0));
+}
+/* Stories naming one of your stocks, strongest first. */
+function portfolioNews(){
+  const res = PF.map(p=>[p.s, p.s.length>=3 && /^[A-Z]+$/.test(p.s) ? new RegExp('(^|[^A-Za-z0-9])'+p.s+'(?![A-Za-z0-9])') : null]);
+  const now = Date.now()/1000;
+  return (DATA.items||[]).filter(i=> i.lead!==false && now-i.ts<3*86400
+      && res.some(([s,rx])=>(i.tickers||[]).includes(s) || (rx && rx.test(i.title))))
+    .sort((a,b)=>(b.impact||NO_IMPACT).score-(a.impact||NO_IMPACT).score || b.ts-a.ts).slice(0,10);
+}
+function renderPortfolio(){
+  const top = document.getElementById('pf-top'), body = document.getElementById('pf-body');
+  if(!PF.length){
+    top.innerHTML = '<p class="lead">Add the stocks you own to see what they are worth, how they are doing, and the news about them.</p>';
+    body.innerHTML = '<p class="note">Saved only in this browser. Nobody else can see it, and it won\'t show up on your other devices.</p>';
+    return;
+  }
+  const rows = portfolioRows(), good = rows.filter(r=>r.ok), missing = rows.filter(r=>!r.ok);
+  if(!good.length){
+    top.innerHTML = `<p class="lead">${PF_LOADED ? 'Prices are not available right now. Your stocks are still saved.' : 'Loading prices…'}</p>`;
+  } else {
+    const sum = k=>good.reduce((a,r)=>a+(r[k]||0),0);
+    const value = sum('value'), day = sum('day'), known = good.filter(r=>r.gain!=null);
+    const gain = known.reduce((a,r)=>a+r.gain,0), cost = known.reduce((a,r)=>a+r.cost,0);
+    const span = ['Sat','Sun'].includes(etNow().wd) ? 'on the last trading day' : 'today';
+    const sorted = [...good].sort((a,b)=>b.day-a.day), best = sorted[0], worst = sorted[sorted.length-1];
+    const line = Math.abs(day)<0.005 ? `Your portfolio did not change ${span}.`
+      : `Your portfolio is ${day>0?'up':'down'} ${usd(Math.abs(day))} ${span}.`
+        + (good.length>1 && best.day>0 ? ` ${best.s} helped most.` : '') + (good.length>1 && worst.day<0 ? ` ${worst.s} hurt most.` : '');
+    top.innerHTML = `<p class="lead">${esc(line)}</p><div class="nums three">
+      <div>Worth now<b>${usd(value)}</b></div>
+      <div>${span==='today'?'Today':'Last trading day'}<b class="${day>0?'up':day<0?'down':''}">${signed(day)}</b><span>${pct(day/(value-day)*100)}</span></div>
+      <div>Total gain or loss<b class="${gain>0?'up':gain<0?'down':''}">${known.length?signed(gain):'—'}</b><span>${known.length&&cost?pct(gain/cost*100):'Add the price you paid'}</span></div></div>`;
+  }
+  const table = `<table class="mb pf"><thead><tr><th>Stock</th><th class="h">Shares</th><th class="h">Paid</th><th class="h">Price</th><th>${['Sat','Sun'].includes(etNow().wd)?'Last day':'Today'}</th><th>Worth</th><th>Gain or loss</th><th class="h">Share of total</th><th></th></tr></thead><tbody>${rows.map(r=>`
+    <tr><td><button class="tk" onclick="loadChart('${escA(r.s)}')">${esc(r.s)}</button><small class="m">${r.n.toLocaleString()} ${r.n===1?'share':'shares'}</small></td>
+      <td class="h">${r.n.toLocaleString()}</td><td class="h">${r.c==null?'—':r.c.toLocaleString()}</td>
+      ${r.ok?`<td class="h">${r.price.toLocaleString()}${r.cur!=='USD'?' '+esc(r.cur):''}</td>
+      <td class="${cls(r.chg)}">${pct(r.chg)}</td><td><b>${usd(r.value)}</b></td>
+      <td class="${r.gain>0?'up':r.gain<0?'down':''}">${r.gain==null?'—':signed(r.gain)+(r.cost?`<small>${pct(r.gain/r.cost*100)}</small>`:'')}</td>
+      <td class="h"><span class="bar"><i style="width:${r.weight.toFixed(1)}%"></i></span>${r.weight<1?'&lt;1':r.weight.toFixed(0)}%</td>`
+      :`<td class="h">—</td><td>—</td><td>—</td><td>—</td><td class="h">—</td>`}
+      <td class="act"><button class="link" onclick="editPosition('${escA(r.s)}')">Edit</button> <button class="link" onclick="removePosition('${escA(r.s)}')">Remove</button></td></tr>`).join('')}</tbody></table>`;
+  const mine = new Set(PF.map(p=>p.s)), soon = comingEarnings().filter(r=>mine.has(r.symbol));
+  PFNEWS = portfolioNews();
+  body.innerHTML = table
+    + (good.length && missing.length ? `<p class="note">No price right now for ${esc(missing.map(r=>r.s).join(', '))}, so it is left out of the totals.</p>` : '')
+    + (good.some(r=>r.cur!=='USD') ? '<p class="note">Totals are in US dollars, using today\'s exchange rate.</p>' : '')
+    + (soon.length ? `<h3>Reporting earnings soon</h3>${soon.map(r=>`<div class="ev"><time>${esc(dayName(r.date))}</time><span>${esc(r.name)}</span><span class="c">${WHEN[r.when]||''}</span></div>`).join('')}` : '')
+    + `<h3>News about your stocks</h3>` + (PFNEWS.map((i,n)=>{ const m = i.impact||NO_IMPACT;
+        return `<button class="mini" onclick="openSummaryFor(PFNEWS[${n}])">${scoreChip(m.score,m.level)} ${esc(i.title)}<small>${timeAgo(i.ts)} ago · ${esc(i.source)}</small></button>`; }).join('')
+      || '<p class="note">No news about your stocks in the last 3 days.</p>')
+    + '<p class="note">Saved only in this browser. Nobody else can see it, and it won\'t show up on your other devices.</p>';
+}
+
 /* ---------------- command line ---------------- */
 function setTab(name){ activeCat = name; hotOnly = false; SYMFILTER = null; renderSymChip(); render(); showPage('feed'); }
 
@@ -2322,6 +2677,7 @@ function showHelp(){
     <p><strong>CN NVDA</strong>: only news about one company &nbsp; <strong>CLR</strong>: clear that</p>
     <p><strong>Q NVDA</strong>: quick price &nbsp; <strong>GP NVDA</strong>: chart</p>
     <p><strong>MOV</strong>: biggest movers &nbsp; <strong>WEI</strong>: world indices &nbsp; <strong>ECO</strong>: calendar</p>
+    <p><strong>PORT</strong>: your portfolio &nbsp; <strong>ERN</strong>: company earnings</p>
     <p><strong>ADD NVDA</strong> / <strong>DEL NVDA</strong>: change your watchlist</p>
     <p><strong>ALRT NQ 30500</strong>: tell me when a price is reached</p>
     <p class="note">Press <b>/</b> to jump to the box. Press <b>Esc</b> to close this.</p>
@@ -2441,6 +2797,8 @@ function runCommand(raw){
     case 'HOT': setTab('All'); hotOnly=true; return render();
     case 'IMP': case 'IMPACT': return setTab(TOP_TAB);
     case 'DIG': case 'DIGEST': case 'BRIEF': return openDigest();
+    case 'PORT': case 'PORTFOLIO': return openPortfolio();
+    case 'ERN': case 'EARNINGS': return openEarnings();
     case 'ENERGY': return setTab(ENERGY_TAB);
     case 'MKT': case 'MS': return setTab('Market Sentiments');
     case 'MACRO': return setTab('Macro');
@@ -2752,7 +3110,9 @@ document.addEventListener('keydown', e=>{
 });
 
 showPage('feed');
-load(); loadEcoStrip();
+load(); loadEcoStrip(); loadEarnings();
+setInterval(loadEarnings, 600000);
+setInterval(()=>{ if(PAGE_NOW==='portfolio') loadPortfolio(); }, 45000);
 setInterval(loadEcoStrip, 600000);
 setInterval(load, 30000);              // poll backend every 30s (served from memory)
 setInterval(()=>render(), 30000);      // refresh relative timestamps
@@ -2777,6 +3137,7 @@ def main():
     threading.Thread(target=quotes_refresher, daemon=True).start()
     threading.Thread(target=daily_bias_refresher, daemon=True).start()
     threading.Thread(target=eco_refresher, daemon=True).start()   # warm ECO cache
+    threading.Thread(target=earnings_refresher, daemon=True).start()
     threading.Thread(target=insight_refresher, daemon=True).start()  # AI scores + digest
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"\n  Athelstane Terminal running ->  http://localhost:{PORT}  (bound {HOST}:{PORT})\n")

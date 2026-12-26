@@ -21,6 +21,9 @@ Then open <http://localhost:8765>.
   Filter by date, tag or impact, or search
 - **Daily Digest**: a 1-minute read with the short version, key numbers, top 5 stories and
   what's coming up. New editions at 7:30am and 4:30pm US Eastern; the last 10 are kept
+- **Portfolio**: type in your stocks to see their worth, gain or loss, news and upcoming
+  earnings. Saved only in your browser, never on the server
+- **Earnings**: who reports in the next 7 trading days, with expected and actual profit per share
 - **Charts**: chart, watchlist, macro board, world indices and sector heatmap
 - **Movers**, **World Indices** and an economic **Events** calendar
 - Price alerts and hot-headline alerts
@@ -43,6 +46,8 @@ the app's own data; the AI only writes the explanations.
 |------|--------|
 | `SYMBOL` | Load chart + news (e.g. `AAPL`, `NQ`, `SPX`, `BTC`) |
 | `DIG` | Daily digest |
+| `PORT` | Your portfolio |
+| `ERN` | Company earnings |
 | `IMP` | Top impact news |
 | `GP sym` | Graph price for a symbol |
 | `DES` / `Q sym` | Quote & description card |
@@ -73,6 +78,7 @@ Optional environment variables:
 - `GEMINI_API_KEY` — free key from <https://aistudio.google.com/apikey>. Turns on AI scores,
   AI digests and article summaries
 - `FINNHUB_API_KEY` — free key from <https://finnhub.io/register>. Adds news per company
+  and a backup source for the Earnings page
 - `CACHE_FILE` — where scores and digests are saved (default `.terminal_cache.json`)
 
 ## Deploy (free)
