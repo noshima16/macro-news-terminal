@@ -1,6 +1,6 @@
 # Athelstane Terminal
 
-A dark macro-news terminal focused on **NASDAQ / S&P 500**. It scores each story
+A market news workstation, dark or light, focused on **NASDAQ / S&P 500**. It scores each story
 for market impact, says why in plain English, and writes a short daily digest.
 Single Python file, **zero dependencies** (stdlib only). No API keys required.
 
@@ -17,12 +17,14 @@ Then open <http://localhost:8765>.
 
 ## Features
 
-- **Feed**: a news wire, newest first: time, headline, topic tags (`FED`, `ENR`, `TECH`...) and
-  the assets it may move. **Top** shows the biggest stories only. Filter by date, tag, impact
-  or asset, or search
+- **News Feed**: newest first: time, headline, source, tickers, topic tags (`FED`, `ENR`, `TECH`...)
+  and impact. Views: Top, Macro, Equities, Futures, Energy, All. Stories open beside the list, and
+  the list keeps your place
 - **Daily Digest**: a small newspaper with a lead story and photo, short sections, "Also notable",
   what your radar caught, and "What moved" across about 45 markets. New editions at 7:30am and
   4:30pm US Eastern; the last 10 are kept
+- **Outlook**: what to watch next, how far each market may move in a day, and the interest rate path
+  traders expect from the Fed
 - **Portfolio**: type in your stocks to see their worth, gain or loss, news and upcoming
   earnings. Saved only in your browser, never on the server
 - **Earnings**: who reports in the next 7 trading days, with expected and actual profit per share
@@ -30,7 +32,9 @@ Then open <http://localhost:8765>.
 - **Events**: the reports and central bank decisions that can move markets, for the next month,
   each explained in one line
 - **Movers** and **World Indices**
-- Price alerts and hot-headline alerts
+- **Market panel** on the right: indices, futures, yields, releases, earnings and your watchlist.
+  Pick, reorder or fold its sections
+- **Alerts** (prices and headlines, while the site is open) and **Settings** (colors, text size)
 - Refreshes by itself (feeds every 1-5 min, screen every 30 s)
 
 ### How scoring works
@@ -47,13 +51,28 @@ Wikimedia Commons, with credit.
 "What moved" shows sigma (σ): today's move divided by that market's normal daily move over
 3 months. Around 1 is normal, 2 or more is a big day.
 
-## Command functions (type in the `CMD` bar, press Enter / `<GO>`)
+### Where the Outlook numbers come from
 
+- **Expected move** = a "fear gauge" (VIX, VXN, MOVE, GVZ, OVX) divided by √252, the usual way to
+  turn a yearly figure into one day. It is an estimate.
+- **Rate path** = Fed funds futures. A month without a Fed meeting gives the expected rate
+  directly; a month with one is split into the days before and after it.
+
+Prices come from Yahoo Finance and can be delayed, so the site always shows when they last traded.
+
+## The look
+
+Every color and size is a variable at the top of the `<style>` block in `market_news.py`. Dark and
+light are two sets of the same variables. The layout has three sizes: desktop (menu, news, market
+panel), narrower windows (icon menu, panel as a drawer) and phones (bar at the bottom).
+
+## Commands (type in the search box, press Enter)
 
 | Code | Action |
 |------|--------|
 | `SYMBOL` | Load chart + news (e.g. `AAPL`, `NQ`, `SPX`, `BTC`) |
 | `DIG` | Daily digest |
+| `OUT` | Outlook |
 | `PORT` | Your portfolio |
 | `ERN` | Company earnings |
 | `IMP` | Top impact news |
@@ -64,12 +83,13 @@ Wikimedia Commons, with credit.
 | `ECO` | Economic calendar for the next month |
 | `TOP` / `N` | All news &nbsp;·&nbsp; `HOT` — biggest stories &nbsp;·&nbsp; `MKT` — stock market news |
 | `CN sym` | Company news for a ticker |
-| `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab (also `ENERGY`) |
+| `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab (also `ENERGY`, `FUT`) |
 | `W` / `ADD sym` · `DEL sym` | Watchlist add / remove |
 | `ALRT sym price` | Set a price alert (e.g. `ALRT NQ 30500`) |
 | `HELP` | Full function menu |
 
-Press `/` anywhere to focus the command line, `Esc` to close a screen.
+Any other words search the news. Press `/` for the search box, arrow keys to move through
+headlines, `Enter` to open one, `Esc` to close it, `[` for the menu and `]` for the market panel.
 
 ## The Events calendar
 
