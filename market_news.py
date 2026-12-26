@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Macro Market News Terminal  --  scored news feed and daily digest for NASDAQ / S&P 500.
+Athelstane Terminal  --  scored news feed and daily digest for NASDAQ / S&P 500.
 
 Zero dependencies (Python 3.9+ stdlib only). No API keys required.
 
@@ -1610,7 +1610,7 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Macro News Terminal</title>
+<title>Athelstane Terminal</title>
 <style>
   :root{
     --bg:#121721; --side:#0e121a; --panel:#171d29; --panel2:#1c2331; --border:#262e3e;
@@ -1633,9 +1633,9 @@ PAGE = r"""<!DOCTYPE html>
   ::-webkit-scrollbar-thumb{background:#2f394c;border-radius:5px}
 
   /* --- left menu --- */
-  .side{flex:0 0 190px;background:var(--side);border-right:1px solid var(--border);
+  .side{flex:0 0 218px;background:var(--side);border-right:1px solid var(--border);
     display:flex;flex-direction:column;padding:16px 0;overflow-y:auto}
-  .brand{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:650;padding:0 16px 18px}
+  .brand{display:flex;align-items:center;gap:10px;font-size:15px;font-weight:650;padding:0 16px 18px;white-space:nowrap}
   .brand i{width:26px;height:26px;border-radius:6px;background:var(--accent);color:#0e121a;
     display:grid;place-items:center;font:800 12px/1 var(--mono)}
   .navh{font-size:11.5px;font-weight:650;color:var(--muted);padding:12px 16px 5px}
@@ -1848,7 +1848,7 @@ PAGE = r"""<!DOCTYPE html>
 </head>
 <body>
 <nav class="side" aria-label="Main menu">
-  <div class="brand"><i>MT</i> Macro Terminal</div>
+  <div class="brand"><i>AT</i> Athelstane Terminal</div>
   <div class="navh">News</div>
   <button class="nav" data-page="feed" onclick="openFeed()">Feed</button>
   <button class="nav" data-page="digest" onclick="openDigest()">Daily Digest <span class="dot hidden" id="dgdot" title="New digest"></span></button>
@@ -2779,7 +2779,7 @@ def main():
     threading.Thread(target=eco_refresher, daemon=True).start()   # warm ECO cache
     threading.Thread(target=insight_refresher, daemon=True).start()  # AI scores + digest
     server = ThreadingHTTPServer((HOST, PORT), Handler)
-    print(f"\n  Macro News Terminal running ->  http://localhost:{PORT}  (bound {HOST}:{PORT})\n")
+    print(f"\n  Athelstane Terminal running ->  http://localhost:{PORT}  (bound {HOST}:{PORT})\n")
     print("  Press Ctrl+C to stop.\n")
     try:
         server.serve_forever()

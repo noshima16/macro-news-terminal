@@ -1,4 +1,4 @@
-# Macro News Terminal
+# Athelstane Terminal
 
 A dark macro-news terminal focused on **NASDAQ / S&P 500**. It scores each story
 for market impact, says why in plain English, and writes a short daily digest.
