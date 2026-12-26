@@ -156,21 +156,85 @@ CHART_CACHE_SECONDS = 60
 SYMBOL_RE = re.compile(r"^[A-Za-z0-9\^\.\=\-]{1,12}$")
 
 # --- Economic calendar (ECO) ---------------------------------------------
-# Free, no-key weekly calendar JSON (ForexFactory data via faireconomy.media).
-# US-focused terminal: show USD events + any High-impact global release.
-ECO_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-# Tried in order until one returns data — some hosts block cloud/datacenter IPs.
-ECO_SOURCES = [
-    "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-    "https://cdn-nfs.faireconomy.media/ff_calendar_thisweek.json",
-    "https://faireconomy.media/ff_calendar_thisweek.json",
+# Official 2027 dates from the White House list "Schedule of Release Dates for
+# Principal Federal Economic Indicators". ADD THE NEXT YEAR'S LIST EACH AUTUMN.
+# (key, name, what it is, importance, US Eastern time, day of the month Jan-Dec)
+OFFICIAL_2027 = [
+    ("jobs", "Jobs report", "How many people got or lost jobs",
+     "High", "8:30", "8 5 5 2 7 4 2 6 3 8 5 3"),
+    ("cpi", "Inflation report (CPI)", "How fast prices are rising in shops",
+     "High", "8:30", "13 11 10 13 12 10 14 11 14 14 10 10"),
+    ("pce", "Spending and PCE inflation", "What people earn and spend, and the inflation number the Fed watches most",
+     "High", "8:30", "28 25 31 29 27 25 29 25 30 28 24 22"),
+    ("gdp", "Economic growth (GDP)", "How much the US economy grew",
+     "High", "8:30", "28 25 31 29 27 25 29 25 30 28 24 22"),
+    ("retail", "Retail sales", "How much people spent in shops and restaurants",
+     "High", "8:30", "15 17 16 16 14 16 16 16 16 15 16 15"),
+    ("ppi", "Producer prices (PPI)", "Prices businesses get for their goods, which can reach shoppers later",
+     "Medium", "8:30", "14 12 12 14 13 11 15 10 10 15 12 15"),
+    ("durable", "Durable goods orders", "Orders for long-lasting things like cars and machines",
+     "Medium", "8:30", "27 25 25 27 27 25 28 25 27 27 24 22"),
+    ("factories", "Factory output", "How much US factories, mines and power plants made",
+     "Medium", "9:15", "15 17 15 15 17 16 16 17 16 18 17 16"),
+    ("wages", "Wage growth (ECI)", "How fast pay is rising",
+     "Medium", "8:30", "29 - - 30 - - 30 - - 29 - -"),
+    ("starts", "New homes started", "How many new homes builders began",
+     "Medium", "8:30", "20 18 17 20 18 17 20 17 21 19 17 16"),
+    ("homes", "New home sales", "How many new homes were sold",
+     "Medium", "10:00", "27 24 23 23 25 24 26 24 24 26 24 22"),
+    ("trade", "Trade balance", "What the US sells to other countries, minus what it buys",
+     "Low", "8:30", "7 4 9 6 5 9 7 5 8 6 4 7"),
+    ("import", "Import prices", "What goods from other countries cost",
+     "Low", "8:30", "15 17 17 16 14 16 16 13 17 19 16 16"),
+    ("productivity", "Productivity", "How much workers produce per hour",
+     "Low", "8:30", "- 4 4 - 6 3 - 5 2 - 4 7"),
+    ("orders", "Factory orders", "All new orders placed with US factories",
+     "Low", "10:00", "7 3 4 2 4 3 2 3 2 4 3 2"),
+    ("building", "Construction spending", "How much was spent on building",
+     "Low", "10:00", "4 1 1 1 3 1 1 2 1 1 1 1"),
+    ("stock", "Business inventories", "How much unsold stock companies hold",
+     "Low", "10:00", "15 17 16 16 14 16 16 16 16 15 16 15"),
+    ("wholesale", "Wholesale inventories", "How much unsold stock wholesalers hold",
+     "Low", "10:00", "8 9 10 8 10 9 9 9 10 7 8 8"),
+    ("credit", "Consumer borrowing", "How much people owe on cards and loans",
+     "Low", "15:00", "8 5 5 7 7 7 8 6 8 7 5 7"),
 ]
-ECO_CACHE_SECONDS = 1800      # 30 min freshness window for the on-demand path;
-                              # a background thread keeps the cache warm so users
-                              # almost never trigger a live (rate-limitable) fetch.
-ECO_REFRESH_SECONDS = 1800    # background refresh cadence once we have data
-ECO_RETRY_SECONDS = 180       # faster retry until the FIRST good pull lands
-_eco_cache = {"fetched": 0.0, "events": []}
+FED_DECISIONS_2027 = "01-27 03-17 04-28 06-09 07-28 09-15 10-27 11-17"
+# (name, country, what, dates, UTC time in winter, has summer time, time is fixed)
+CENTRAL_BANKS_2027 = [
+    ("European Central Bank", "EU", "Sets interest rates for the euro countries",
+     "02-04 03-18 04-29 06-10 07-22 09-09 10-28 12-16", "13:15", True, True),
+    ("Bank of England", "UK", "Sets interest rates for the UK",
+     "02-04 03-18 04-29 06-17 07-29 09-16 11-04 12-16", "12:00", True, True),
+    ("Bank of Japan", "Japan", "Sets interest rates for Japan",
+     "01-22 03-18 04-28 06-11 07-22 09-22 10-29 12-17", "03:00", False, False),
+]
+# key -> (name, what it is, importance, usual US Eastern time)
+ECO_INFO = {
+    **{key: (name, what, impact, at) for key, name, what, impact, at, _ in OFFICIAL_2027},
+    "fed": ("Fed interest rate decision", "The US central bank sets interest rates. This can move every market",
+            "High", "14:00"),
+    "minutes": ("Fed meeting notes", "What Fed officials said to each other at their last meeting", "Medium", "14:00"),
+    "beige": ("Fed Beige Book", "What businesses around the US are telling the Fed", "Low", "14:00"),
+    "claims": ("Weekly jobless claims", "How many people newly asked for unemployment pay", "Medium", "8:30"),
+    "early": ("Early trade and store stock numbers", "A first look at US trade and unsold goods", "Low", "8:30"),
+}
+BEA_URL = "https://apps.bea.gov/API/signup/release_dates.json"
+CENSUS_URL = "https://www.census.gov/economic-indicators/calendar-listview.html"
+FED_URL = "https://www.federalreserve.gov/json/calendar.json"
+CENSUS_NAMES = [
+    ("Advance Monthly Sales for Retail", "retail"), ("Advance Report on Durable Goods", "durable"),
+    ("Advance Economic Indicators", "early"), ("New Residential Construction", "starts"),
+    ("New Residential Sales", "homes"), ("Construction Spending", "building"),
+    ("Full Report - Manufacturers", "orders"), ("Manufacturing and Trade", "stock"),
+    ("Monthly Wholesale Trade", "wholesale"),
+]
+FED_NAMES = [("FOMC Meeting", "fed"), ("FOMC Minutes", "minutes"), ("Beige Book", "beige"),
+             ("G.17", "factories"), ("G.19", "credit")]
+ECO_DAYS = 31                   # how far ahead the Events page looks
+ECO_REFRESH_SECONDS = 12 * 3600
+ECO_RETRY_SECONDS = 3600
+_eco_live = {}                  # agency -> events from its live schedule
 
 # --- Earnings calendar ----------------------------------------------------
 EARN_NASDAQ_URL = "https://api.nasdaq.com/api/calendar/earnings?date="
@@ -739,98 +803,153 @@ def fetch_chart(symbol, rng="1d"):
 
 
 # --------------------------------------------------------------------------
-# Economic calendar (Bloomberg's ECO) — fetched on demand, cached server-side.
+# Economic calendar. The year's dates are built in, so it always works; live
+# schedules from the agencies then correct any date that has moved.
 # --------------------------------------------------------------------------
-def _eco_fetch_rows():
-    """Pull raw calendar rows, trying each source until one works. faireconomy
-    (ForexFactory's data mirror) blocks some datacenter IPs / bare requests, so
-    we send full browser-like headers and keep a fallback mirror. Raises the
-    last error if every source fails, so the caller can surface the reason."""
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.forexfactory.com/",
-        "Origin": "https://www.forexfactory.com",
-        "Connection": "close",
-    }
-    last_err = None
-    for url in ECO_SOURCES:
+def _nth_sunday(year, month, nth):
+    first = datetime(year, month, 1)
+    return first + timedelta(days=(6 - first.weekday()) % 7 + 7 * (nth - 1))
+
+
+def _last_sunday(year, month):
+    last = datetime(year, month, 31)            # only used for March and October
+    return last - timedelta(days=(last.weekday() + 1) % 7)
+
+
+def us_time(day, hhmm):
+    """Unix time of a US Eastern date and time."""
+    hour, minute = map(int, hhmm.split(":"))
+    summer = _nth_sunday(day.year, 3, 2) <= day < _nth_sunday(day.year, 11, 1)
+    return (day + timedelta(hours=hour + (4 if summer else 5), minutes=minute)).replace(
+        tzinfo=timezone.utc).timestamp()
+
+
+def _eco_event(key, day, hhmm=""):
+    title, what, impact, usual = ECO_INFO[key]
+    return {"key": key, "day": day.strftime("%Y-%m-%d"), "title": title, "what": what,
+            "impact": impact, "country": "US", "ts": us_time(day, hhmm or usual), "fixed": True}
+
+
+def built_in_events():
+    out = []
+    for key, _, _, _, _, days in OFFICIAL_2027:
+        out += [_eco_event(key, datetime(2027, month, int(d)))
+                for month, d in enumerate(days.split(), 1) if d != "-"]
+    out += [_eco_event("fed", datetime.strptime("2027-" + d, "%Y-%m-%d")) for d in FED_DECISIONS_2027.split()]
+    for name, country, what, days, utc_winter, summer_time, fixed in CENTRAL_BANKS_2027:
+        for d in days.split():
+            day = datetime.strptime("2027-" + d, "%Y-%m-%d")
+            summer = summer_time and _last_sunday(2027, 3) <= day < _last_sunday(2027, 10)
+            hour, minute = map(int, utc_winter.split(":"))
+            ts = (day + timedelta(hours=hour - (1 if summer else 0), minutes=minute)).replace(tzinfo=timezone.utc)
+            out.append({"key": country, "day": "2027-" + d, "title": name + " rate decision", "what": what,
+                        "impact": "High", "country": country, "ts": ts.timestamp(), "fixed": fixed})
+    return out
+
+
+def weekly_claims(start, days):
+    """Jobless claims come out every Thursday, or Wednesday if Thursday is a holiday."""
+    out = []
+    for n in range(days):
+        day = start + timedelta(days=n)
+        if day.weekday() == 3:
+            out.append(_eco_event("claims", day - timedelta(days=1) if _thursday_holiday(day) else day))
+    return out
+
+
+def _thursday_holiday(day):
+    return ((day.month, day.day) in ((1, 1), (6, 19), (7, 4), (11, 11), (12, 25))
+            or (day.month == 11 and 22 <= day.day <= 28))       # Thanksgiving
+
+
+def _get_official(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "news-digest/1.0 (release calendar)"})
+    with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT, context=SSL_CTX) as resp:
+        return resp.read().decode("utf-8-sig", "ignore")
+
+
+def bea_dates():
+    data, out = json.loads(_get_official(BEA_URL)), []
+    for name, key in (("Gross Domestic Product", "gdp"), ("Personal Income and Outlays", "pce"),
+                      ("U.S. International Trade in Goods and Services", "trade")):
+        for iso in set((data.get(name) or {}).get("release_dates") or []):
+            utc = datetime.fromisoformat(iso).astimezone(timezone.utc)
+            event = _eco_event(key, datetime(utc.year, utc.month, utc.day))     # always a US morning
+            out.append({**event, "ts": utc.timestamp()})
+    return out
+
+
+def census_dates():
+    out, now = [], et_now()
+    pages = [_get_official(CENSUS_URL)]
+    if now.month == 12:         # by then the main page shows only next year
         try:
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT, context=SSL_CTX) as resp:
-                rows = json.load(resp)
-            if isinstance(rows, list) and rows:
-                return rows
-            last_err = RuntimeError(f"{url.split('//')[-1].split('/')[0]}: empty/invalid")
+            pages.append(_get_official(CENSUS_URL.replace(".html", f"-{now.year}.html")))
         except Exception as e:
-            last_err = e
-    raise last_err or RuntimeError("no economic-calendar source reachable")
+            print("calendar: no Census page for this year:", type(e).__name__)
+    for row in re.findall(r"<tr.*?</tr>", "".join(pages), re.DOTALL):
+        when = re.search(r'sorttable_customkey="(\d{12})"', row)
+        name = re.search(r"<a[^>]*>(.*?)</a>", row, re.DOTALL)
+        key = name and next((k for start, k in CENSUS_NAMES if clean_text(name[1]).startswith(start)), None)
+        if when and key:
+            day = datetime.strptime(when[1][:8], "%Y%m%d")
+            out.append(_eco_event(key, day, when[1][8:10] + ":" + when[1][10:]))
+    return out
 
 
-def _parse_eco(rows):
-    events = []
-    for r in (rows if isinstance(rows, list) else []):
-        country = str(r.get("country") or "").upper()
-        impact = str(r.get("impact") or "").strip()
-        title = clean_text(r.get("title") or "")
-        if not title:
+def fed_dates():
+    out = []
+    for e in json.loads(_get_official(FED_URL))["events"]:
+        title, month = clean_text(e.get("title") or ""), e.get("month") or ""
+        key = next((k for start, k in FED_NAMES if title.startswith(start)), None)
+        days = re.findall(r"\d+", str(e.get("days") or ""))
+        if not key or not days or not re.fullmatch(r"\d{4}-\d\d", month):
             continue
-        # Keep it relevant to a NASDAQ / S&P 500 desk: all US events, plus any
-        # High-impact global release (ECB, BOE, China GDP, etc.).
-        if country != "USD" and impact != "High":
-            continue
-        dt = parse_date(r.get("date") or "")
-        events.append({
-            "title": title,
-            "country": country,
-            "impact": impact,
-            "forecast": str(r.get("forecast") or "").strip(),
-            "previous": str(r.get("previous") or "").strip(),
-            "actual": str(r.get("actual") or "").strip(),
-            "ts": dt.timestamp() if dt else 0,
-            "iso": dt.isoformat() if dt else "",
-        })
-    events.sort(key=lambda e: e["ts"])
-    return events
+        clock = re.match(r"(\d+):(\d\d) ([ap])", e.get("time") or "")
+        hhmm = f"{int(clock[1]) % 12 + (12 if clock[3] == 'p' else 0)}:{clock[2]}" if clock else ""
+        for d in days[-1:] if key == "fed" else days:       # a meeting ends with the decision
+            out.append(_eco_event(key, datetime.strptime(f"{month}-{int(d):02d}", "%Y-%m-%d"), hhmm))
+    return out
+
+
+def merge_events(base, live):
+    """Live dates replace the built-in ones for the same report and month."""
+    known = {(e["key"], e["day"][:7]) for e in live}
+    events = {(e["key"], e["day"]): e
+              for e in [b for b in base if (b["key"], b["day"][:7]) not in known] + live}
+    return sorted(events.values(), key=lambda e: (e["ts"], e["key"]))
 
 
 def refresh_eco():
-    """Pull + cache the calendar. Raises on failure so callers can react."""
-    events = _parse_eco(_eco_fetch_rows())
-    if events:
-        with _lock:
-            _eco_cache.update(fetched=time.time(), events=events)
-    return events
+    """Ask each agency for its latest dates. Returns the names that failed."""
+    failed = []
+    for name, get in (("BEA", bea_dates), ("Census", census_dates), ("Fed", fed_dates)):
+        try:
+            got = get()
+            if not got:
+                raise ValueError("no dates found")
+            with _lock:
+                _eco_live[name] = got
+        except Exception as e:
+            failed.append(name)
+            print(f"calendar update from {name} failed:", type(e).__name__, getattr(e, "code", ""))
+    return failed
 
 
 def get_eco():
-    """Return (events, error). Serves the warm cache; only fetches live if the
-    cache is empty/stale, and falls back to STALE data on a fetch failure — so a
-    429 from the shared feed never blanks the calendar once we've pulled it once."""
-    now = time.time()
+    """Events from yesterday to about a month ahead."""
+    today = datetime.now(timezone.utc).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     with _lock:
-        cached = _eco_cache["events"]
-        fresh = cached and now - _eco_cache["fetched"] < ECO_CACHE_SECONDS
-    if fresh:
-        return cached, None
-    try:
-        return refresh_eco(), None
-    except Exception as e:
-        return (cached, None) if cached else ([], e)
+        live = [e for events in _eco_live.values() for e in events]
+    events = merge_events(built_in_events() + weekly_claims(today - timedelta(days=8), ECO_DAYS + 16), live)
+    first = (today - timedelta(days=1)).replace(tzinfo=timezone.utc).timestamp()
+    return [e for e in events if first <= e["ts"] < first + (ECO_DAYS + 1) * 86400]
 
 
 def eco_refresher():
-    """Keep the calendar cache warm. Retries fast until the first good pull, then
-    settles into a slow cadence. Jittered so many free-tier instances sharing an
-    egress IP don't all hit the feed in lockstep (which is what triggers 429s)."""
     while True:
-        try:
-            got = refresh_eco()
-            delay = ECO_REFRESH_SECONDS if got else ECO_RETRY_SECONDS
-        except Exception:
-            delay = ECO_RETRY_SECONDS
-        time.sleep(delay + random.uniform(0, 45))
+        failed = refresh_eco()
+        time.sleep((ECO_RETRY_SECONDS if failed else ECO_REFRESH_SECONDS) + random.uniform(0, 45))
 
 
 # --------------------------------------------------------------------------
@@ -1318,13 +1437,12 @@ def top_stories(limit, hours=24):
 
 
 def upcoming_events(hours=36, limit=5):
+    """The important events coming up; on quiet days, the next three."""
     now = time.time()
-    with _lock:
-        events = [e for e in _eco_cache["events"] if now < e["ts"] < now + hours * 3600]
-    rank = {"High": 0, "Medium": 1}
-    picked = sorted((e for e in events if e["impact"] in rank),
-                    key=lambda e: (rank[e["impact"]], e["ts"]))[:limit]
-    return sorted(picked, key=lambda e: e["ts"])
+    events = [e for e in get_eco() if e["ts"] > now and e["impact"] != "Low"]
+    soon = sorted((e for e in events if e["ts"] < now + hours * 3600),
+                  key=lambda e: (e["impact"] != "High", e["ts"]))[:limit]
+    return sorted(soon, key=lambda e: e["ts"]) or events[:3]
 
 
 CONTEXT_NUMBERS = ["S&P 500", "Nasdaq", "Dow", "VIX", "US 10Y", "Crude Oil", "Gold", "Bitcoin"]
@@ -1338,7 +1456,7 @@ def market_numbers():
 
 def _market_context():
     nums = "; ".join(f"{n['label']} {n['price']} ({n['change']:+}%)" for n in market_numbers())
-    events = "; ".join(f"{e['country']} {e['title']} (forecast {e['forecast'] or 'n/a'})"
+    events = "; ".join(f"{e['country']} {e['title']} on {e['day']}"
                        for e in upcoming_events())
     return f"Latest prices: {nums or 'not available'}\nComing up: {events or 'nothing major listed'}"
 
@@ -1974,16 +2092,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 self._send(200, json.dumps({"error": f"No chart data for {symbol}."}))
         elif self.path.startswith("/api/eco"):
-            events, err = get_eco()
-            if events:
-                self._send(200, json.dumps({"events": events}))
-            elif isinstance(err, urllib.error.HTTPError) and err.code == 429:
-                self._send(200, json.dumps({"events": [], "error":
-                    "Calendar feed is busy — refreshing in the background, "
-                    "try again in a minute."}))
-            else:
-                self._send(200, json.dumps({"events": [], "error":
-                    "Economic calendar temporarily unavailable."}))
+            self._send(200, json.dumps({"events": get_eco()}))
         elif self.path.startswith("/api/earnings"):
             with _lock:
                 rows = _earnings["rows"]
@@ -2226,11 +2335,11 @@ PAGE = r"""<!DOCTYPE html>
   .ecoday{font-size:13.5px;font-weight:650;background:var(--bg);padding:16px 0 6px;border-bottom:1px solid var(--border);position:sticky;top:0}
   .ecorow{display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid #1c2330;font-size:13.5px}
   .ecorow.past{opacity:.55}
-  .ecot{flex:0 0 48px;color:var(--amber);font:600 12px var(--mono)}
+  .ecot{flex:0 0 60px;color:var(--amber);font:600 12px var(--mono)}
   .ecoimp{display:inline-block;flex:0 0 8px;width:8px;height:8px;border-radius:50%;background:#56627a}
   .ecoimp.hi{background:var(--down)} .ecoimp.me{background:var(--amber)} .ecoimp.ho{background:var(--cyan)}
   .econm{flex:1;min-width:0} .econm .ecoc{color:var(--cyan);font-size:12px}
-  .ecovals{display:flex;gap:12px;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
+  .econm small{display:block;color:var(--muted);font-size:12.5px}
 
   /* --- earnings + portfolio --- */
   .cut{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -2306,7 +2415,7 @@ PAGE = r"""<!DOCTYPE html>
     body[data-view=digest] #cmd{display:none}
     .next{padding:9px 14px} .tmrw{display:none}
     .nextcols{grid-template-columns:1fr;gap:7px}
-    #releases .ev:nth-child(n+2),#earnstrip .ev:nth-child(n+3){display:none}
+    #releases .ev~.ev,#earnstrip .ev:nth-child(n+3){display:none}
     .earnrow{grid-template-columns:auto minmax(0,1fr) auto;gap:4px 10px} .ew{grid-column:3;grid-row:1}
     .earnrow .tk{grid-column:1;grid-row:1} .en{grid-column:2;grid-row:1} .ev2{grid-column:1 / -1}
     .pfform label{flex:1 1 40%} .pfform input{width:100%;font-size:16px} .go{flex:1 1 100%}
@@ -2337,7 +2446,7 @@ PAGE = r"""<!DOCTYPE html>
     .grid .panel{overflow:visible;border-bottom:1px solid var(--border)}
     #p-chart{height:320px} .chartbody{overflow:hidden}
     #p-bottom{display:block} #p-mini{order:3}
-    .movgrid{grid-template-columns:1fr} .ecovals{display:none}
+    .movgrid{grid-template-columns:1fr}
   }
   @media(prefers-reduced-motion:no-preference){ .row.fresh{animation:fl 1.6s ease-out} @keyframes fl{0%{background:#24375c}} }
 </style>
@@ -2548,10 +2657,11 @@ function renderNext(){
   const day = new Date().toLocaleDateString('en-GB', {weekday:'short', day:'numeric', month:'short'});
   document.getElementById('nexth').innerHTML = `<b>Today, ${esc(day)}</b>`
     + (ECO.length ? ` · ${today.length} report${today.length===1?'':'s'} left` : '')
-    + (tmrw ? `<span class="tmrw"> · Tomorrow starts with ${clock24(tmrw.ts)} ${esc(tmrw.country)} ${esc(tmrw.title)}</span>` : '');
-  document.getElementById('releases').innerHTML = today.slice(0,3).map(e=>
-    `<div class="ev"><time>${clock24(e.ts)}</time><span class="c">${esc(e.country)}</span><span>${esc(e.title)}</span></div>`).join('')
-    || `<div class="one">${ECO.length ? 'No releases left today.' : 'The calendar is not available right now.'}</div>`;
+    + (tmrw ? `<span class="tmrw"> · Tomorrow starts with ${ecoClock(tmrw)} ${esc(tmrw.country)} ${esc(tmrw.title)}</span>` : '');
+  const row = (e,when)=>`<div class="ev" title="${escA(e.what)}"><time>${when}</time><span class="c">${esc(e.country)}</span><span>${esc(e.title)}</span></div>`;
+  document.getElementById('releases').innerHTML = !ECO.length ? '<div class="one">The calendar is not available right now.</div>'
+    : today.length ? today.slice(0,3).map(e=>row(e, ecoClock(e))).join('')
+    : '<div class="one">None left today. Next:</div>'+left.slice(0,2).map(e=>row(e, ecoDay(e)+' '+ecoClock(e))).join('');
 }
 
 /* ---------------- daily digest ---------------- */
@@ -2618,7 +2728,7 @@ function renderDigest(r){
         : r.ai_enabled ? 'This is the basic version, made without AI.'
         : 'This is the basic version. Add a free GEMINI_API_KEY to get simple AI explanations.'}</p></article>
     <aside class="moved">${renderMood(latest)}${renderMoves(d.moves)}
-      ${d.events.length?`<h5 style="margin-top:26px">Coming up</h5>${d.events.map(e=>`<div class="ev"><time>${localDay(e.ts)} ${clock24(e.ts)}</time><span>${esc(e.title)}</span></div>`).join('')}`:''}</aside>`;
+      ${d.events.length?`<h5 style="margin-top:26px">Coming up</h5>${d.events.map(e=>`<div class="ev"><time>${ecoDay(e)} ${ecoClock(e)}</time><span>${esc(e.title)}</span></div>`).join('')}`:''}</aside>`;
   trimShowMore();
 }
 /* "Show more" only where text is really cut off, which depends on the screen. */
@@ -3157,46 +3267,38 @@ function showGlobal(){
   openScreen('world', body);
 }
 
-/* ECO — economic calendar for the week (Bloomberg's ECO screen). */
+/* ---------------- events (economic calendar) ---------------- */
+let ECO_SHOW = 'big';
+function ecoClock(e){ return e.fixed===false ? 'any time' : clock24(e.ts); }
+function ecoDay(e){
+  const d = localDay(e.ts), far = e.ts - Date.now()/1000 > 6*86400;
+  return far ? new Date(e.ts*1000).toLocaleDateString('en-GB', {day:'numeric', month:'short'}) : d;
+}
 async function showEco(){
-  openScreen('calendar',
-    '<div class="spin">Loading this week’s releases…</div>');
-  try{
-    const r = await fetch('/api/eco');
-    const d = await r.json();
-    const ev = d.events || [];
-    if(!ev.length){
-      if(PAGE_NOW==='calendar') document.getElementById('screen').innerHTML =
-        '<div class="errmsg">'+esc(d.error||'No events found for this week.')+'</div>';
-      return;
-    }
-    const fmtDay = ts => new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',
-      weekday:'short',month:'short',day:'numeric'}).format(new Date(ts*1000));
-    const fmtTime = ts => new Intl.DateTimeFormat('en-US',{timeZone:'America/New_York',
-      hour:'2-digit',minute:'2-digit',hour12:false}).format(new Date(ts*1000));
-    const impCls = i => i==='High'?'hi':i==='Medium'?'me':i==='Holiday'?'ho':'';
-    const nowS = Date.now()/1000;
-    let html = '', curDay = null;
-    ev.forEach(e=>{
-      const day = e.ts ? fmtDay(e.ts) : 'Date TBD';
-      if(day!==curDay){ curDay=day; html += `<div class="ecoday">${esc(day)}</div>`; }
-      const past = e.ts && e.ts < nowS;
-      const val = (lbl,v)=> v ? `<span class="ecov"><b>${lbl}</b> ${esc(v)}</span>` : '';
-      html += `<div class="ecorow ${past?'past':''}">
-        <span class="ecot">${e.ts?fmtTime(e.ts):'—'}</span>
-        <span class="ecoimp ${impCls(e.impact)}" title="${esc(e.impact||'')}"></span>
-        <span class="econm">${e.country&&e.country!=='USD'?'<b class="ecoc">'+esc(e.country)+'</b> ':''}${esc(e.title)}</span>
-        <span class="ecovals">${val('Actual',e.actual)}${val('Expected',e.forecast)}${val('Last',e.previous)}</span>
-      </div>`;
-    });
-    if(PAGE_NOW==='calendar') document.getElementById('screen').innerHTML =
-      '<div class="ecowrap">'+html+'</div>'+
-      '<div class="cachenote">Times are US Eastern. Importance: <span class="ecoimp hi"></span> high '+
-      '<span class="ecoimp me"></span> medium <span class="ecoimp"></span> low</div>';
-  }catch(e){
-    if(PAGE_NOW==='calendar') document.getElementById('screen').innerHTML =
-      '<div class="errmsg">Calendar service unavailable.</div>';
-  }
+  openScreen('calendar', '<div class="spin">Loading the calendar…</div>');
+  if(!ECO.length) await loadEcoStrip();
+  renderEco();
+}
+function renderEco(){
+  if(PAGE_NOW!=='calendar') return;
+  const el = document.getElementById('screen'), now = Date.now()/1000;
+  if(!ECO.length){ el.innerHTML = '<div class="errmsg">The calendar is not available right now. Try again in a minute.</div>'; return; }
+  const tab = (id,label)=>`<button class="chipbtn ${ECO_SHOW===id?'cur':''}" onclick="ECO_SHOW='${id}';renderEco()">${label}</button>`;
+  const start = new Date().setHours(0,0,0,0)/1000;
+  const rows = ECO.filter(e=>e.ts>=start && (ECO_SHOW==='all' || e.impact==='High' || (ECO_SHOW==='mid' && e.impact==='Medium')));
+  let html = `<p class="lead">Reports and decisions that can move markets, for the next month.</p>
+    <div class="older">${tab('big','Most important')}${tab('mid','Important')}${tab('all','All')}</div>`, day = null;
+  rows.forEach(e=>{
+    const d = dayHeading(e.ts), name = d==='Today' ? d : new Date(e.ts*1000).toLocaleDateString('en-GB', {weekday:'long', day:'numeric', month:'long'});
+    if(name!==day){ day = name; html += `<div class="ecoday">${esc(name)}</div>`; }
+    html += `<div class="ecorow ${e.ts<now?'past':''}"><span class="ecot">${ecoClock(e)}</span>
+      <span class="ecoimp ${e.impact==='High'?'hi':e.impact==='Medium'?'me':''}" title="${escA(e.impact)}"></span>
+      <span class="econm">${e.country!=='US'?'<b class="ecoc">'+esc(e.country)+'</b> ':''}${esc(e.title)}<small>${esc(e.what)}</small></span></div>`;
+  });
+  if(!rows.length) html += '<div class="empty">Nothing here in the next month.</div>';
+  el.innerHTML = '<div class="ecowrap">'+html+`</div><div class="cachenote">Times are in your time zone.
+    <span class="ecoimp hi"></span> most important <span class="ecoimp me"></span> important <span class="ecoimp"></span> small.
+    Dates come from the US government and the central banks.</div>`;
 }
 
 /* DES / Q — a quick quote + description card for one symbol. */
@@ -3560,6 +3662,7 @@ load(); loadEcoStrip(); loadEarnings();
 setInterval(loadEarnings, 600000);
 setInterval(()=>{ if(PAGE_NOW==='portfolio') loadPortfolio(); }, 45000);
 setInterval(()=>{ if(!ECO.length) loadEcoStrip(); }, 60000);
+setInterval(loadEcoStrip, 3600000);
 setInterval(loadEcoStrip, 600000);
 setInterval(load, 30000);              // poll backend every 30s (served from memory)
 setInterval(()=>render(), 30000);      // refresh relative timestamps
@@ -3582,7 +3685,7 @@ def main():
     refresh_movers()
     threading.Thread(target=background_refresher, daemon=True).start()
     threading.Thread(target=quotes_refresher, daemon=True).start()
-    threading.Thread(target=eco_refresher, daemon=True).start()   # warm ECO cache
+    threading.Thread(target=eco_refresher, daemon=True).start()   # calendar date changes
     threading.Thread(target=earnings_refresher, daemon=True).start()
     threading.Thread(target=moves_refresher, daemon=True).start()    # "What moved"
     threading.Thread(target=insight_refresher, daemon=True).start()  # AI scores + digest

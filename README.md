@@ -27,7 +27,9 @@ Then open <http://localhost:8765>.
   earnings. Saved only in your browser, never on the server
 - **Earnings**: who reports in the next 7 trading days, with expected and actual profit per share
 - **Charts**: chart, watchlist, macro board, world indices and sector heatmap
-- **Movers**, **World Indices** and an economic **Events** calendar
+- **Events**: the reports and central bank decisions that can move markets, for the next month,
+  each explained in one line
+- **Movers** and **World Indices**
 - Price alerts and hot-headline alerts
 - Refreshes by itself (feeds every 1-5 min, screen every 30 s)
 
@@ -59,7 +61,7 @@ Wikimedia Commons, with credit.
 | `DES` / `Q sym` | Quote & description card |
 | `MOV` / `MOST` | Top mega-cap gainers & losers on the day |
 | `WEI` | World equity indices (global monitor) |
-| `ECO` | Economic calendar for the week (US + high-impact global) |
+| `ECO` | Economic calendar for the next month |
 | `TOP` / `N` | All news &nbsp;·&nbsp; `HOT` — biggest stories &nbsp;·&nbsp; `MKT` — stock market news |
 | `CN sym` | Company news for a ticker |
 | `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab (also `ENERGY`) |
@@ -68,6 +70,17 @@ Wikimedia Commons, with credit.
 | `HELP` | Full function menu |
 
 Press `/` anywhere to focus the command line, `Esc` to close a screen.
+
+## The Events calendar
+
+The 2027 dates are built in, from the White House list of
+[Principal Federal Economic Indicators](https://www.whitehouse.gov/wp-content/uploads/2026/10/FY2027-PFEI.pdf)
+and the central banks' published meeting dates. Twice a day the app also checks the live schedules
+of the BEA, the Census Bureau and the Federal Reserve, which replace any date that has moved.
+
+The Labor Department (jobs, CPI, PPI) has no live check, because its site refuses automated
+visits. **Each autumn, add the next year's dates** to `OFFICIAL_2027`, `FED_DECISIONS_2027` and
+`CENTRAL_BANKS_2027`. The calendar shows dates only, not forecasts or results.
 
 ## Configure
 
