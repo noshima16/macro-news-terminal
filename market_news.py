@@ -347,7 +347,7 @@ def strip_ns(tag):
 # Personal-money letters ("My wife wants to buy...") that publishers mix into market feeds.
 ADVICE_RE = re.compile(r"^(?:my|i|i'm|i've|we're|we've)\b|^'.{5,60}': (?:my|i|i'm|we)\b|\bmoneyist\b"
                        r"|\b(?:my|our) (?:husband|wife|mother|father|mom|dad|parents|son|daughter|friend|brother"
-                       r"|sister|kids|children|boyfriend|girlfriend|partner|neighbor|life savings)\b"
+                       r"|sister|kids|children|boyfriend|girlfriend|partner|neighbor|life savings|bank account)\b"
                        r"|\b(?:should|can|do|did|am) (?:i|we)\b", re.IGNORECASE)
 
 
@@ -1630,7 +1630,7 @@ def radar_items(limit=12):
     items.sort(key=lambda i: -i["impact"]["score"])
     for i in items:
         topic = next((name for tag, name in RADAR_TOPICS if tag in i["tags"]), None)
-        if topic and i["impact"]["score"] >= 25 and not FLUFF_RE.search(i["title"]):
+        if topic and i["impact"]["score"] >= 10 and not FLUFF_RE.search(i["title"]):
             out.append({"ts": i["ts"], "topic": topic, "title": i["title"], "text": i["summary"],
                         "source": i["source"], "link": i["link"], "tickers": i["tickers"]})
     return sorted(out[:limit], key=lambda r: r["ts"])
@@ -1656,6 +1656,23 @@ def build_digest(key):
             "radar": radar_items(), "moves": moves, "events": upcoming_events()}
 
 
+# Words that mean "not done yet" or "not certain".
+HEDGE_RE = re.compile(r"^(?:\S+ ){1,2}to\b|\b(?:will|won't|would|may|might|could|plans?|planned|planning|set|expect\w*|likely|about"
+                      r"|consider\w*|propos\w*|seeks?|wants?|threaten\w*|warns?|says?|said|claims?|claimed|reportedly"
+                      r"|report(?:s|ed)?|allege\w*|possible|soon|if|agrees?|agreed|vows?|pledges?|eyes?|weighs?|urges?"
+                      r"|fears?|hopes?|bets?|outlook|forecasts?|heads?|heading|talks?|next)\b", re.IGNORECASE)
+PLANNED_RE = re.compile(r"\b(?:will|may|might|could|would|plans? to|set to|expected to|likely to|considering"
+                        r"|reportedly|threatens? to|wants to|seeks to|about to)\b|^(?:\S+ ){1,4}to (?!the\b|a\b|an\b|\d)[a-z]+\b",
+                        re.IGNORECASE)
+
+
+def honest_title(ai_title, source_titles):
+    """The AI's headline, unless it states as done what the source says is only
+    planned or claimed; then the source's own headline."""
+    planned = [t for t in source_titles if PLANNED_RE.search(t)]
+    return planned[0] if planned and planned[0] == source_titles[0] and not HEDGE_RE.search(ai_title) else ai_title
+
+
 def ai_digest(d):
     """Return digest `d` rewritten as a short, plain-English front page by AI."""
     pool = d["pool"]
@@ -1670,7 +1687,9 @@ def ai_digest(d):
         "text hard to follow. Rules: simple everyday English, short sentences (max 16 words), "
         "one idea per sentence. If you must use a finance word, explain it in round brackets. No "
         "advice on what to buy or sell. Report news that happened; leave out opinion, "
-        "predictions and stock tips. Never say the same thing twice. Use only facts given below; never invent names, numbers "
+        "predictions and stock tips. Never say the same thing twice. Keep every fact as certain "
+        "as the source has it: if something is planned, possible, claimed or reported, say so, and "
+        "never write it as already done. Use only facts given below; never invent names, numbers "
         "or quotes. If there are few facts, write less. Write numbers as digits, like 0.7%.\n"
         "Return ONLY JSON in this shape:\n"
         '{"kicker": "<topic of story 0, 1-3 words>", '
@@ -1696,11 +1715,12 @@ def ai_digest(d):
         out = {s["link"]: s for i in ids for s in pool[i]["sources"]}
         return list(out.values())[:4]
     headline, deck = _short(r.get("headline"), 120), _short(r.get("deck"), 320)
+    headline = headline and honest_title(headline, [pool[0]["title"]])
     sections = []
     for s in r.get("sections") or []:
         ids = known(s.get("ids")) if isinstance(s, dict) else []
         if ids and _short(s.get("title"), 90) and _short(s.get("text"), 600):
-            sections.append({"title": _short(s["title"], 90), "text": _short(s["text"], 600),
+            sections.append({"title": honest_title(_short(s["title"], 90), [pool[i]["title"] for i in ids]), "text": _short(s["text"], 600),
                              "sources": sources(ids)})
     notable = [{"text": _short(s.get("text"), 260), "sources": sources(known(s.get("id")))[:2]}
                for s in r.get("notable") or [] if isinstance(s, dict) and known(s.get("id"))
