@@ -344,6 +344,18 @@ def strip_ns(tag):
     return tag.split("}")[-1] if "}" in tag else tag
 
 
+# Personal-money letters ("My wife wants to buy...") that publishers mix into market feeds.
+ADVICE_RE = re.compile(r"^(?:my|i|i'm|i've|we're|we've)\b|^'.{5,60}': (?:my|i|i'm|we)\b|\bmoneyist\b"
+                       r"|\b(?:my|our) (?:husband|wife|mother|father|mom|dad|parents|son|daughter|friend|brother"
+                       r"|sister|kids|children|boyfriend|girlfriend|partner|neighbor|life savings)\b"
+                       r"|\b(?:should|can|do|did|am) (?:i|we)\b", re.IGNORECASE)
+
+
+def is_advice_column(title):
+    title = title.replace("\u2019", "'").replace("\u2018", "'")
+    return bool(ADVICE_RE.search(title)) and not tag_tickers(title)
+
+
 def fetch_feed(name, url, category):
     items = []
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
@@ -376,7 +388,7 @@ def fetch_feed(name, url, category):
             elif tag in ("pubDate", "published", "updated", "date") and not date_s:
                 date_s = child.text or ""
 
-        if not title or not link:
+        if not title or not link or is_advice_column(title):
             continue
         dt = parse_date(date_s)
         blob = title + " " + summary
@@ -404,6 +416,9 @@ def _finnhub_items(rows, category="Markets", source="Finnhub"):
         link = (a.get("url") or "").strip()
         if not title or not link:
             continue
+        publisher = source
+        if title.endswith(" - Reuters"):
+            title, publisher = title[:-10], "Reuters"
         summary = clean_text(a.get("summary") or "")[:280]
         blob = title + " " + summary
         hot = bool(HOT_RE.search(blob))
@@ -412,7 +427,7 @@ def _finnhub_items(rows, category="Markets", source="Finnhub"):
         ts = float(a.get("datetime") or 0)
         out.append({
             "title": title, "link": link, "summary": summary,
-            "source": source, "category": category,
+            "source": publisher, "category": category,
             "ts": ts,
             "iso": datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else "",
             "hot": hot, "market": hot or bool(tickers),
@@ -1059,7 +1074,9 @@ SHOCK_RE = re.compile(r"\b(?:plung|surg|soar|crash|tumbl|slump|selloff|sell-off|
 FLUFF_RE = re.compile(r"\bstocks? to (?:buy|watch|own)\b|\bshould you\b|\bbetter buy\b|\bcramer\b"
                       r"|\bhere's (?:why|how|what)\b|\bif you'?d? invested\b|\bpersonal finance\b"
                       r"|\bdividend stocks?\b|\benforcement action\b|\bmy (?:husband|wife|mother|father|\d+)\b"
-                      r"|\bretire(?:ment|es|d)?\b", re.IGNORECASE)
+                      r"|\bretire(?:ment|es|d)?\b|^prediction\b|\bpredictions\b|\bhistory (?:says|suggests)\b"
+                      r"|\brare warning\b|\bsounds? (?:an|the) alarm\b|\binvestors (?:just )?gets?\b"
+                      r"|\binvestors (?:just )?got\b|\bfour-year cycle\b", re.IGNORECASE)
 # Topic tags: (code on the feed, plain name, words that trigger it).
 TAG_RULES = [
     ("FED", "Fed (US central bank)", r"\bfed(?:eral reserve)?\b|\bfomc\b|\bpowell\b"),
@@ -1520,6 +1537,7 @@ def moves_refresher():
 # Digest photo: a free-to-use picture from Wikimedia Commons, always credited.
 # --------------------------------------------------------------------------
 _photo_next = 0         # don't ask the photo site before this time
+PHOTO_HOSTS = ("https://thumb.wikimedia.org/", "https://upload.wikimedia.org/")
 COMMONS_URL = "https://commons.wikimedia.org/w/api.php"
 FREE_LICENSE_RE = re.compile(r"^(?:public domain|pd\b|cc0|cc[ -]by(?:[ -]sa)?(?![ -](?:sa|nc|nd))\b)", re.IGNORECASE)
 
@@ -1543,9 +1561,10 @@ def find_photo(query):
         meta = info.get("extmetadata") or {}
         license_name = clean_text((meta.get("LicenseShortName") or {}).get("value") or "")
         url, width, height = info.get("thumburl") or "", info.get("width") or 0, info.get("height") or 1
-        if (info.get("mime") == "image/jpeg" and url.startswith("https://upload.wikimedia.org/")
+        if (info.get("mime") == "image/jpeg" and url.startswith(PHOTO_HOSTS)
                 and FREE_LICENSE_RE.match(license_name) and width >= 1000 and 1.2 <= width / height <= 2.4):
-            artist = _short((meta.get("Artist") or {}).get("value") or "", 60) or "Unknown author"
+            artist = re.sub(r"<span[^>]*display: ?none.*?</span>", "", (meta.get("Artist") or {}).get("value") or "")
+            artist = _short(artist, 60) or "Unknown author"
             name = re.sub(r"^File:|\.\w+$", "", page.get("title") or "")
             return {"url": url, "page": info.get("descriptionurl") or "", "name": _short(name, 90),
                     "credit": f"{artist}, {license_name}, Wikimedia Commons"}
@@ -1611,7 +1630,7 @@ def radar_items(limit=12):
     items.sort(key=lambda i: -i["impact"]["score"])
     for i in items:
         topic = next((name for tag, name in RADAR_TOPICS if tag in i["tags"]), None)
-        if topic and i["impact"]["score"] >= 20:
+        if topic and i["impact"]["score"] >= 25 and not FLUFF_RE.search(i["title"]):
             out.append({"ts": i["ts"], "topic": topic, "title": i["title"], "text": i["summary"],
                         "source": i["source"], "link": i["link"], "tickers": i["tickers"]})
     return sorted(out[:limit], key=lambda r: r["ts"])
@@ -1649,14 +1668,15 @@ def ai_digest(d):
     prompt = (
         "Write the front page of a short daily market newspaper, for a reader who finds long "
         "text hard to follow. Rules: simple everyday English, short sentences (max 16 words), "
-        "one idea per sentence. If you must use a finance word, explain it in brackets. No "
-        "advice on what to buy or sell. Use only facts given below; never invent names, numbers "
+        "one idea per sentence. If you must use a finance word, explain it in round brackets. No "
+        "advice on what to buy or sell. Report news that happened; leave out opinion, "
+        "predictions and stock tips. Never say the same thing twice. Use only facts given below; never invent names, numbers "
         "or quotes. If there are few facts, write less. Write numbers as digits, like 0.7%.\n"
         "Return ONLY JSON in this shape:\n"
         '{"kicker": "<topic of story 0, 1-3 words>", '
         '"headline": "<clear headline for story 0, max 11 words>", '
         '"deck": "<1-2 sentences: the main point of story 0>", '
-        '"body": ["<paragraph on what happened, 2-3 sentences>", '
+        '"body": ["<new details that are not in the deck, 2-3 sentences>", '
         '"<paragraph starting with Why it matters:, 1-2 sentences>"], '
         '"photo": "<2-3 words to search for a photo of a place or thing in story 0, like '
         'oil tanker or Federal Reserve building; never a person>", '
@@ -1738,6 +1758,16 @@ def next_edition():
                 return at.date().isoformat() + "-" + part, time.time() + (at - et).total_seconds()
 
 
+def wait_for_scores(limit=45):
+    """Right after a start the AI ranking takes a few seconds, and the digest needs it."""
+    end = time.time() + limit
+    while time.time() < end:
+        with _lock:
+            if _ai_errors["score"] or any(i["impact"]["ai"] for i in _state["items"] if i.get("impact")):
+                return
+        time.sleep(1)
+
+
 def upgrade_digest(key):
     """AI-write one edition. Started when someone opens it, so an unread digest
     costs no quota."""
@@ -1748,6 +1778,10 @@ def upgrade_digest(key):
             d = _digests.get(key)
         if not d or d["ai"] or len(d["pool"]) < 5:
             return
+        wait_for_scores()
+        ranked = build_digest(key)          # pick the stories again, now by AI rank
+        if len(ranked["pool"]) >= 5:
+            d = {**ranked, "made": d["made"]}
         if not take_ai_call("digest", MAX_DIGEST_CALLS_PER_DAY):
             return
         try:
@@ -2109,7 +2143,7 @@ PAGE = r"""<!DOCTYPE html>
   .edn.cur{color:var(--purple);font-weight:600} .edn.cur:before{background:var(--purple)}
   .edn small{display:block;font-weight:400;font-size:12px;color:var(--muted)}
   .kicker{color:var(--purple);font-size:13px;font-weight:600;margin:0 0 7px}
-  .paper h2{font-family:"Playfair Display",Georgia,"Times New Roman",serif;font-size:32px;line-height:1.2;font-weight:700;margin:0 0 14px;text-wrap:balance}
+  .paper h2{font-family:"Playfair Display",Georgia,"Times New Roman",serif;font-size:32px;line-height:1.2;font-weight:700;margin:0 0 14px;text-wrap:balance;font-variant-numeric:lining-nums}
   .deck{font-size:17.5px;line-height:1.55;margin:0 0 12px}
   .dateline{color:var(--muted);font-size:12.5px;margin:0 0 20px}
   .paper figure{margin:0 0 20px} .paper figure img{display:block;width:100%;max-height:340px;object-fit:cover;border-radius:8px;background:var(--panel)}
@@ -2497,7 +2531,7 @@ function renderNext(){
     + (tmrw ? `<span class="tmrw"> · Tomorrow starts with ${clock24(tmrw.ts)} ${esc(tmrw.country)} ${esc(tmrw.title)}</span>` : '');
   document.getElementById('releases').innerHTML = today.slice(0,3).map(e=>
     `<div class="ev"><time>${clock24(e.ts)}</time><span class="c">${esc(e.country)}</span><span>${esc(e.title)}</span></div>`).join('')
-    || `<div class="one">${ECO.length ? 'No releases left today.' : 'The calendar is still loading. It can take a few minutes.'}</div>`;
+    || `<div class="one">${ECO.length ? 'No releases left today.' : 'The calendar is not available right now.'}</div>`;
 }
 
 /* ---------------- daily digest ---------------- */
