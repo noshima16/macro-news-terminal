@@ -62,7 +62,7 @@ FEEDS = [
     ("CNBC Economy",      "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258", "Macro"),
     ("MarketWatch Pulse", "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",                          "Macro"),
     ("Investing Economy", "https://www.investing.com/rss/news_25.rss",                                            "Macro"),
-    ("Yahoo Finance",     "https://finance.yahoo.com/news/rssindex",                                              "Macro"),
+    ("Yahoo Finance",     "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US", "Macro"),
 
     # --- Federal Reserve / Central Banks ---
     ("Fed Press",         "https://www.federalreserve.gov/feeds/press_all.xml",                                   "Fed"),
@@ -72,15 +72,13 @@ FEEDS = [
     ("CNBC Markets",      "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20409666", "Markets"),
     ("CNBC Top News",     "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=100003114","Markets"),
     ("MarketWatch Top",   "https://feeds.content.dowjones.io/public/rss/mw_topstories",                           "Markets"),
-    ("Nasdaq Markets",    "https://www.nasdaq.com/feed/rssoutbound?category=Markets",                             "Markets"),
+    ("MarketWatch Live",  "https://feeds.content.dowjones.io/public/rss/mw_realtimeheadlines",                    "Markets"),
     ("CNBC Investing",    "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15839069", "Markets"),
-    # Nasdaq "US Markets" republishes MT Newswires market wraps (pre-market /
-    # midday / close "Stock Market News for ..." summaries) all session long.
-    ("Nasdaq US Markets", "https://www.nasdaq.com/feed/rssoutbound?category=US%20Markets",                        "Markets"),
+    ("CNBC Earnings",     "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=15839135", "Markets"),
+    ("CNBC Energy",       "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19836768", "Markets"),
 
     # --- Tech / Nasdaq-heavy ---
     ("CNBC Technology",   "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=19854910", "Tech"),
-    ("Nasdaq Tech",       "https://www.nasdaq.com/feed/rssoutbound?category=Technology",                          "Tech"),
 
     # --- Finance / Investing ---
     ("CNBC Finance",      "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=10000664", "Finance"),
@@ -88,11 +86,8 @@ FEEDS = [
 ]
 
 # Virtual tab (not tied to a single feed): a live, cross-source view of every
-# NASDAQ / S&P 500 related headline plus the MT Newswires market wraps.
+# NASDAQ / S&P 500 related headline.
 MARKET_TAB = "Market Sentiments"
-# Sources whose items always count as market-relevant, regardless of keywords
-# (the MT Newswires daily wraps don't always say "S&P"/"Nasdaq" in the title).
-MARKET_SOURCES = {"Nasdaq US Markets"}
 
 # Tab order in the UI. Categories not listed fall to the end, alphabetically.
 CATEGORY_ORDER = ["Macro", "Markets", "Fed", "Tech", "Finance"]
@@ -196,6 +191,7 @@ EARN_FINNHUB_URL = "https://finnhub.io/api/v1/calendar/earnings"
 EARN_REFRESH_SECONDS = 3 * 3600
 EARN_RETRY_SECONDS = 15 * 60
 _earnings = {"rows": [], "fetched": 0.0}
+_names = {}                     # ticker -> company name (from Finnhub)
 
 # --- AI article summaries (Google Gemini, free tier) ---------------------
 # Set GEMINI_API_KEY (from https://aistudio.google.com/apikey) to enable.
@@ -206,13 +202,12 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 # Daily bias is a simple classification, so run it on Flash-Lite: it's a
 # SEPARATE free-tier quota bucket, so the bias job can't starve summaries.
 GEMINI_BIAS_MODEL = os.environ.get("GEMINI_BIAS_MODEL", "gemini-flash-lite-latest")
+# Scoring tries these in order: each model has its own free daily quota.
+GEMINI_SCORE_MODELS = [GEMINI_BIAS_MODEL, "gemini-2.5-flash-lite"]
 
 # Measured reality (2026-06): the free tier allows only ~20 generate_content
 # requests/day PER MODEL. Budget accordingly — this is not a generous quota.
 MAX_SUMMARIES_PER_DAY = int(os.environ.get("MAX_SUMMARIES_PER_DAY", "16"))
-# Bias every 6h = 4 calls/day on its own (Lite) bucket. It used to run every
-# 30 min (48/day), which silently ate the entire quota and killed summaries.
-DAILY_BIAS_REFRESH_SECONDS = int(os.environ.get("DAILY_BIAS_REFRESH_SECONDS", "21600"))
 
 
 def _gemini_url(model):
@@ -408,9 +403,7 @@ def fetch_feed(name, url, category):
             "ts": dt.timestamp() if dt else 0,
             "iso": dt.isoformat() if dt else "",
             "hot": hot,
-            # "market" powers the live "Market Sentiments" tab: NASDAQ/S&P 500
-            # related items from any source, plus the MT Newswires market wraps.
-            "market": hot or name in MARKET_SOURCES,
+            "market": hot,      # powers the "Market Sentiments" tab
             "tickers": tag_tickers(blob),
             "tone": score_tone(blob),
         })
@@ -856,6 +849,22 @@ def _earnings_nasdaq(days):
     return rows
 
 
+def _company_names(symbols):
+    """Names for these tickers. Finnhub's list is big, so keep only what we need."""
+    known = dict(MOVERS_UNIVERSE)
+    if symbols - set(_names) - set(known):
+        try:
+            url = ("https://finnhub.io/api/v1/stock/symbol?exchange=US&token="
+                   + urllib.parse.quote(FINNHUB_API_KEY))
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=40, context=SSL_CTX) as resp:
+                _names.update((r["symbol"], (r.get("description") or "").title())
+                              for r in json.load(resp) if r.get("symbol") in symbols)
+        except Exception as e:
+            print("company names error:", type(e).__name__)
+    return {**_names, **known}
+
+
 def _earnings_finnhub(days):
     if not FINNHUB_API_KEY:
         return []
@@ -864,7 +873,7 @@ def _earnings_finnhub(days):
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT, context=SSL_CTX) as resp:
         data = json.load(resp).get("earningsCalendar") or []
-    names = dict(MOVERS_UNIVERSE)
+    names = _company_names({r.get("symbol") for r in data})
     when = {"bmo": "before", "amc": "after"}
     # Finnhub gives no company value here, so size goes by expected quarterly sales.
     return [_earnings_row(r.get("symbol"), names.get(r.get("symbol")), r.get("date"),
@@ -889,6 +898,7 @@ def refresh_earnings():
             continue
         if rows:
             rows.sort(key=lambda r: (r["date"], -r["rank"]))
+            rows = list({(r["symbol"], r["date"]): r for r in reversed(rows)}.values())[::-1]
             with _lock:
                 _earnings.update(rows=rows, fetched=time.time())
             return True
@@ -946,9 +956,10 @@ def extract_article_text(url):
     return text[:6000]
 
 
-def gemini_generate(prompt, max_tokens=700, model=None, as_json=False):
-    config = {"temperature": 0.3, "maxOutputTokens": max_tokens,
-              "thinkingConfig": {"thinkingBudget": 0}}
+def gemini_generate(prompt, max_tokens=700, model=None, as_json=False, no_thinking=True):
+    config = {"temperature": 0.3, "maxOutputTokens": max_tokens}
+    if no_thinking:
+        config["thinkingConfig"] = {"thinkingBudget": 0}
     if as_json:
         config["responseMimeType"] = "application/json"
     body = json.dumps({
@@ -961,8 +972,14 @@ def gemini_generate(prompt, max_tokens=700, model=None, as_json=False):
         _gemini_url(model or GEMINI_MODEL), data=body, method="POST",
         headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
     )
-    with urllib.request.urlopen(req, timeout=60 if as_json else 25, context=SSL_CTX) as resp:
-        data = json.load(resp)
+    try:
+        with urllib.request.urlopen(req, timeout=60 if as_json else 25, context=SSL_CTX) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        # Some models refuse to have thinking switched off; ask again without that.
+        if e.code != 400 or not no_thinking:
+            raise
+        return gemini_generate(prompt, max_tokens + 1500, model, as_json, no_thinking=False)
     cands = data.get("candidates") or []
     if not cands:
         raise RuntimeError("Gemini returned no candidates")
@@ -1049,9 +1066,10 @@ TAG_RULES = [(tag, re.compile(rx, re.IGNORECASE)) for tag, rx in TAG_RULES]
 IMPACT_ASSETS = ("S&P 500", "Nasdaq", "Dollar", "US 10Y", "Oil", "Gold", "Bitcoin")
 HEAVYWEIGHTS = {"AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "TSLA", "AVGO"}
 
-# AI re-scoring budget. It shares Flash-Lite's ~20/day free quota with the bias
-# job (4/day), so 12 leaves headroom. One call scores a whole batch.
+# AI re-scoring budget (~20 free calls a day per model). One call scores a whole
+# batch and also gives the day's overall bias.
 MAX_SCORE_CALLS_PER_DAY = int(os.environ.get("MAX_SCORE_CALLS_PER_DAY", "12"))
+BIAS_MAX_AGE = 6 * 3600
 SCORE_BATCH = 25
 SCORE_GAP_ACTIVE = 75 * 60      # between AI scoring calls while the US market is active
 SCORE_GAP_QUIET = 4 * 3600      # overnight / weekends
@@ -1071,6 +1089,7 @@ CACHE_FILE = os.environ.get("CACHE_FILE") or os.path.join(
 _ai_scores = {}                 # link -> {"score", "dir", "why", "at"}
 _digests = {}                   # edition key ("2026-01-31-am") -> digest dict
 _ai_usage = {"day": "", "score": 0, "digest": 0}
+_ai_errors = {"score": "", "digest": ""}    # why the last AI call failed, if it did
 _ai_next = {"score": 0.0, "digest": 0.0}    # earliest time of the next AI call
 _digest_busy = threading.Lock()
 _cache_lock = threading.Lock()
@@ -1095,6 +1114,7 @@ def load_cache():
         with _lock:
             _ai_scores.update(saved.get("scores") or {})
             _digests.update(saved.get("digests") or {})
+            _state["daily_bias"] = saved.get("bias") or {}
             _ai_usage.update(saved.get("usage") or {})
             _ai_next.update(saved.get("next") or {})
     except FileNotFoundError:
@@ -1105,7 +1125,7 @@ def load_cache():
 
 def save_cache():
     with _lock:
-        blob = json.dumps({"scores": _ai_scores, "digests": _digests,
+        blob = json.dumps({"scores": _ai_scores, "bias": _state["daily_bias"], "digests": _digests,
                            "usage": _ai_usage, "next": _ai_next})
     with _cache_lock:
         try:
@@ -1252,7 +1272,7 @@ def top_stories(limit, hours=24):
         leads = [i for i in _state["items"] if i.get("lead")]
     now = time.time()
     recent = [i for i in leads if now - i["ts"] < hours * 3600]
-    if len(recent) < 5:
+    if sum(i["impact"]["score"] >= 40 for i in recent) < 5:
         recent = [i for i in leads if now - i["ts"] < 72 * 3600]
     return sorted(recent, key=lambda i: (-i["impact"]["score"], -i["ts"]))[:limit]
 
@@ -1289,6 +1309,17 @@ def gemini_json(prompt, max_tokens, model):
     return json.loads(re.sub(r"^```(?:json)?|```$", "", txt.strip()).strip())
 
 
+def ai_error(e):
+    """A short, safe description of an AI failure for the log and /api/news."""
+    if isinstance(e, urllib.error.HTTPError):
+        try:
+            status = json.loads(e.read().decode("utf-8", "ignore"))["error"]["status"]
+        except Exception:
+            status = ""
+        return f"HTTP {e.code} {status}".strip()
+    return type(e).__name__
+
+
 def _short(value, limit):
     s = clean_text(value) if isinstance(value, str) else ""
     return s if len(s) <= limit else s[:limit].rsplit(" ", 1)[0] + "…"
@@ -1298,8 +1329,9 @@ def ai_score_stories():
     """Re-score the strongest not-yet-scored stories in one AI call."""
     with _lock:
         known = set(_ai_scores)
+        bias_old = time.time() - _state["daily_bias"].get("at", 0) > BIAS_MAX_AGE
     todo = [i for i in top_stories(80) if not i["impact"]["ai"] and i["link"] not in known][:SCORE_BATCH]
-    if len(todo) < 3 or not take_ai_call("score", MAX_SCORE_CALLS_PER_DAY):
+    if not todo or (len(todo) < 3 and not bias_old) or not take_ai_call("score", MAX_SCORE_CALLS_PER_DAY):
         return
     lines = "\n".join(f"{n}. {i['title']} | {i['summary'][:160]} | {len(i['sources'])} publisher(s)"
                       f" | tickers: {', '.join(i['tickers']) or 'none'}"
@@ -1310,10 +1342,11 @@ def ai_score_stories():
         "Scale: 0-39 = little effect, 40-69 = could move one sector or a big stock, "
         "70-100 = could move the whole market. Be strict: most stories are under 40. Opinion "
         "pieces, stock tips and old news score low.\n"
-        "Return ONLY a JSON array with one object per story: "
-        '{"id": <number>, "score": <0-100>, "dir": "up"|"down"|"mixed", '
+        "Return ONLY JSON in this shape: "
+        '{"bias": "Bullish"|"Bearish"|"Mixed", "bias_why": "<one short, simple sentence: what the '
+        'news as a whole means for US stocks>", "stories": [{"id": <number>, "score": <0-100>, "dir": "up"|"down"|"mixed", '
         '"why": "<max 18 words, simple everyday English, no jargon>", '
-        '"assets": {"<asset>": <-3 to 3>}}.\n'
+        '"assets": {"<asset>": <-3 to 3>}}]}. Include one object per story.\n'
         "In assets, list at most 3 assets the story pushes clearly up (+) or down (-); 3 is a "
         "strong push. Leave it empty if unsure. For US 10Y use the yield. Allowed names: "
         + ", ".join(IMPACT_ASSETS) + ", or a ticker listed on that story.\n"
@@ -1321,9 +1354,22 @@ def ai_score_stories():
         f"MARKET CONTEXT\n{_market_context()}\n\nSTORIES\n{lines}"
     )
     gap = SCORE_GAP_ACTIVE if market_is_active() else SCORE_GAP_QUIET
-    got = {}
+    got, bias, problem = {}, None, ""
     try:
-        for r in gemini_json(prompt, 3500, GEMINI_BIAS_MODEL):
+        for n, model in enumerate(GEMINI_SCORE_MODELS):
+            try:
+                reply = gemini_json(prompt, 3800, model)
+                break
+            except Exception as e:
+                problem = ai_error(e)
+                print(f"impact scoring error ({model}): {problem}")
+                if n == len(GEMINI_SCORE_MODELS) - 1:
+                    raise
+        problem = ""
+        why = _short(reply.get("bias_why"), 240)
+        if reply.get("bias") in ("Bullish", "Bearish", "Mixed") and why:
+            bias = {"label": reply["bias"], "rationale": why, "at": time.time()}
+        for r in reply["stories"]:
             try:
                 n, score = int(r["id"]), int(r["score"])
             except (KeyError, TypeError, ValueError):
@@ -1335,9 +1381,12 @@ def ai_score_stories():
                     "assets": clean_assets(r.get("assets"), todo[n]["tickers"]),
                     "dir": r.get("dir") if r.get("dir") in ("up", "down", "mixed") else "mixed"}
     except Exception as e:
-        print("impact scoring error:", e)
+        problem = problem or ai_error(e)
         gap = AI_BACKOFF_SECONDS
     with _lock:
+        _ai_errors["score"] = problem
+        if bias:
+            _state["daily_bias"] = bias
         _ai_next["score"] = time.time() + gap
         _ai_scores.update(got)
         for link in sorted(_ai_scores, key=lambda l: -_ai_scores[l]["at"])[600:]:
@@ -1408,7 +1457,9 @@ def ai_digest(d):
         "Write a short daily market digest for a reader who finds long text hard to follow. "
         "Rules: simple everyday English, short sentences (max 15 words), one idea per "
         "sentence. If you must use a finance word, explain it in brackets. No advice on what "
-        "to buy or sell. Use only the facts given; never invent numbers.\n"
+        "to buy or sell. Use only the facts given; never invent numbers. Write numbers as "
+        "digits, like 0.7%. The reader already sees the index prices next to your text, so use "
+        "the quick list for news, not for index moves.\n"
         "Return ONLY JSON in this shape:\n"
         '{"mood": "<one sentence: how the market is doing and why>", '
         '"quick": ["<3 short sentences: the most important things today>"], '
@@ -1468,9 +1519,12 @@ def upgrade_digest(key):
             better = ai_digest(d)
             with _lock:
                 _digests[key] = better
+                _ai_errors["digest"] = ""
         except Exception as e:
-            print("digest AI error:", e)
+            problem = ai_error(e)
+            print("digest AI error:", problem)
             with _lock:
+                _ai_errors["digest"] = problem
                 _ai_next["digest"] = time.time() + 15 * 60
         save_cache()
     finally:
@@ -1502,49 +1556,6 @@ def insight_refresher():
             except Exception as e:
                 print(f"{job.__name__} error:", e)
         time.sleep(60)
-
-
-def compute_daily_bias():
-    """Ask Gemini for the day's overall bullish/bearish read from the headlines."""
-    if not GEMINI_API_KEY:
-        return
-    with _lock:
-        items = [i for i in _state["items"] if i.get("market")][:25]
-    if not items:
-        return
-    headlines = "\n".join(f"- {i['title']}" for i in items)
-    prompt = (
-        "You are a markets analyst. Based ONLY on these news headlines, give the "
-        "overall bias for US equities (NASDAQ and S&P 500) for today. Respond on a "
-        "SINGLE line in EXACTLY this format, nothing else:\n"
-        "<Bullish|Bearish|Mixed> - <one short sentence explaining the net read>\n\n"
-        "Headlines:\n" + headlines
-    )
-    try:
-        txt = gemini_generate(prompt, 200, model=GEMINI_BIAS_MODEL)
-    except Exception as e:
-        print("daily bias error:", e)
-        return
-    low = txt.lower()
-    label = "Bullish" if low.startswith("bull") else "Bearish" if low.startswith("bear") else "Mixed"
-    rationale = txt
-    for sep in (" - ", " — ", ":"):
-        if sep in txt:
-            rationale = txt.split(sep, 1)[1].strip()
-            break
-    with _lock:
-        _state["daily_bias"] = {"label": label, "rationale": rationale[:240],
-                                "updated": datetime.now(timezone.utc).isoformat()}
-    print(f"[{datetime.now().strftime('%H:%M:%S')}] daily bias: {label}")
-
-
-def daily_bias_refresher():
-    while True:
-        try:
-            compute_daily_bias()
-        except Exception as e:
-            print("daily bias refresh error:", e)
-        time.sleep(DAILY_BIAS_REFRESH_SECONDS)
 
 
 def summarize_article(url, title, rss_summary):
@@ -1621,6 +1632,7 @@ class Handler(BaseHTTPRequestHandler):
                     "sectors": _state["sectors"],
                     "global": _state["global"],
                     "movers": _state["movers"],
+                    "ai": {"on": bool(GEMINI_API_KEY), "errors": _ai_errors},
                     "digest_key": max(_digests, default=None),
                     "chart_tabs": [{"symbol": s, "label": l} for s, l in CHART_TABS],
                 }
@@ -2180,7 +2192,7 @@ function renderNext(){
   document.getElementById('releases').innerHTML = left.slice(0,3).map(e=>
     `<div class="ev"><time>${localDay(e.ts)} ${localTime(e.ts)}</time><span class="c">${esc(e.country)}</span>
       <span>${esc(e.title)}</span></div>`).join('')
-    || '<div class="one">No big reports left this week.</div>';
+    || `<div class="one">${ECO.length ? 'No big reports left this week.' : 'The calendar is still loading. It can take a few minutes.'}</div>`;
 }
 
 /* ---------------- daily digest ---------------- */
@@ -2485,22 +2497,29 @@ const WHEN = {before:'Before open', after:'After close'};
 function eps(v){ return v==null ? '—' : (v<0?'−$':'$')+Math.abs(v).toFixed(2); }
 function mySymbols(){ return new Set(PF.map(p=>p.s).concat(WATCH)); }
 function comingEarnings(){ return EARN.filter(r=>r.date>=etDate() && r.actual==null); }
+/* Large companies, or the medium ones in a week when no large one reports. */
+function biggest(rows){
+  const large = rows.filter(r=>r.size==='Large');
+  return large.length ? large : rows.filter(r=>r.size==='Medium');
+}
 function renderEarnStrip(){
-  const big = comingEarnings().filter(r=>r.size==='Large');
+  const big = biggest(comingEarnings());
   document.getElementById('earnstrip').innerHTML = big.slice(0,3).map(r=>
     `<div class="ev"><time>${esc(dayName(r.date).split(',')[0])}</time><button class="tk" onclick="loadChart('${escA(r.symbol)}')">${esc(r.symbol)}</button>
-      <span class="cut">${esc(r.name)}</span><span class="c">${r.est!=null?'expected '+eps(r.est):''}</span></div>`).join('')
+      <span class="cut">${r.name===r.symbol?'':esc(r.name)}</span><span class="c">${r.est!=null?'expected '+eps(r.est):''}</span></div>`).join('')
     || `<div class="one">${EARN.length ? 'No big companies report in the next few days.' : 'Earnings list not available right now.'}</div>`;
 }
 function openEarnings(){ showPage('earnings'); renderEarnings(); }
 function renderEarnings(){
   const mine = mySymbols();
-  const rows = EARN.filter(r=> EARN_SHOW==='all' || (EARN_SHOW==='mine' ? mine.has(r.symbol) : r.size==='Large'));
+  const rows = EARN_SHOW==='all' ? EARN : EARN_SHOW==='mine' ? EARN.filter(r=>mine.has(r.symbol)) : biggest(EARN);
   const tab = (id,label)=>`<button class="chipbtn ${EARN_SHOW===id?'cur':''}" onclick="EARN_SHOW='${id}';renderEarnings()">${label}</button>`;
   let html = `<p class="lead">Companies telling investors how much money they made. Stocks often jump or drop right after.</p>
     <div class="older">${tab('big','Big companies')}${tab('mine','My stocks')}${tab('all','All')}</div>`;
   if(!EARN.length) html += `<div class="errmsg gap">The earnings list isn't available right now. If this keeps happening, a free FINNHUB_API_KEY should fix it.</div>`;
   else if(!rows.length) html += `<div class="empty">${EARN_SHOW==='mine' ? 'None of the stocks in your portfolio or watchlist report in the next few days.' : 'No big companies report in the next few days.'}</div>`;
+  if(rows.length && EARN_SHOW==='big' && rows[0].size!=='Large')
+    html += '<p class="note">It is a quiet week: no very big companies report. These are the medium-sized ones.</p>';
   let day = null;
   rows.forEach(r=>{
     if(r.date!==day){ day = r.date; html += `<div class="ecoday">${esc(dayName(day))}</div>`; }
@@ -2508,7 +2527,7 @@ function renderEarnings(){
       : r.actual<r.est ? '<b class="down">Worse than expected</b>' : 'As expected') : '';
     html += `<div class="earnrow"><span class="ew">${WHEN[r.when]||'Time not set'}</span>
       <button class="tk" onclick="loadChart('${escA(r.symbol)}')">${esc(r.symbol)}</button>
-      <span class="en">${esc(r.name)}${r.size?` <small>${r.size}</small>`:''}</span>
+      <span class="en">${r.name===r.symbol?'':esc(r.name)}${r.size?` <small>${r.size}</small>`:''}</span>
       <span class="ev2">${r.actual!=null?`Actual <b>${eps(r.actual)}</b> `:''}Expected <b>${eps(r.est)}</b>${r.last!=null?` Last year <b>${eps(r.last)}</b>`:''} ${beat}</span></div>`;
   });
   html += `<p class="note">The dollar amounts are profit per share: the company's profit divided by its number of shares. Dates can change.</p>`;
@@ -2990,8 +3009,9 @@ function checkBreaking(){
 function topView(items){
   const now = Date.now()/1000, leads = items.filter(i=>i.lead && i.impact);
   let pick = leads.filter(i=>now-i.ts < 86400);
-  if(pick.length < 5) pick = leads.filter(i=>now-i.ts < 3*86400);
-  return pick.sort((a,b)=>b.impact.score-a.impact.score || b.ts-a.ts).slice(0,30);
+  if(pick.filter(i=>i.impact.score>=40).length < 5) pick = leads.filter(i=>now-i.ts < 3*86400);
+  pick = pick.sort((a,b)=>b.impact.score-a.impact.score || b.ts-a.ts).slice(0,30);
+  return pick.filter((i,n)=>n<5 || i.impact.score>=20);     // leave out filler
 }
 function symbolItems(){
   const local = DATA.items.filter(i=>(i.tickers||[]).includes(SYMFILTER));
@@ -3113,6 +3133,7 @@ showPage('feed');
 load(); loadEcoStrip(); loadEarnings();
 setInterval(loadEarnings, 600000);
 setInterval(()=>{ if(PAGE_NOW==='portfolio') loadPortfolio(); }, 45000);
+setInterval(()=>{ if(!ECO.length) loadEcoStrip(); }, 60000);
 setInterval(loadEcoStrip, 600000);
 setInterval(load, 30000);              // poll backend every 30s (served from memory)
 setInterval(()=>render(), 30000);      // refresh relative timestamps
@@ -3135,7 +3156,6 @@ def main():
     refresh_movers()
     threading.Thread(target=background_refresher, daemon=True).start()
     threading.Thread(target=quotes_refresher, daemon=True).start()
-    threading.Thread(target=daily_bias_refresher, daemon=True).start()
     threading.Thread(target=eco_refresher, daemon=True).start()   # warm ECO cache
     threading.Thread(target=earnings_refresher, daemon=True).start()
     threading.Thread(target=insight_refresher, daemon=True).start()  # AI scores + digest

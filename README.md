@@ -4,8 +4,8 @@ A dark macro-news terminal focused on **NASDAQ / S&P 500**. It scores each story
 for market impact, says why in plain English, and writes a short daily digest.
 Single Python file, **zero dependencies** (stdlib only). No API keys required.
 
-It pulls free public RSS feeds (CNBC, MarketWatch, Yahoo Finance, Investing.com,
-Nasdaq, and the Federal Reserve) and groups headlines about the same event.
+It pulls free public RSS feeds (CNBC, MarketWatch, Yahoo Finance, Investing.com
+and the Federal Reserve) and groups headlines about the same event.
 
 ## Run locally
 
