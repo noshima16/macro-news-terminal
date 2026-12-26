@@ -2131,11 +2131,17 @@ def date_section(e):
     return {"title": f"{e['title']}: {day_words(e['day'])}", "text": e["what"] + ".", "sources": []}
 
 
+# Words too common in market news to show that two texts are about the same thing.
+COMMON_WORDS = set("that this with from will have says said more than year week market markets stock stocks "
+                   "about after investors traders report reports they their could would next what when which "
+                   "history over into still could some people many".split())
+
+
 def ai_outlook(d):
     """Return outlook `d` rewritten as a short, plain-English look ahead by AI."""
     pool, events = d["pool"], d["event_pool"]
-    lines = "\n".join(f"{n}. {s['title']} | {s['text']}" for n, s in enumerate(pool))
-    dates = "\n".join(f"{n}. {day_words(e['day'])}: {e['country']} {e['title']} ({e['what']})" for n, e in enumerate(events))
+    lines = "\n".join(f"S{n}. {s['title']} | {s['text']}" for n, s in enumerate(pool))
+    dates = "\n".join(f"D{n}. {day_words(e['day'])}: {e['country']} {e['title']} ({e['what']})" for n, e in enumerate(events))
     with _lock:
         rates = _outlook_numbers["rates"]
     path = (f"Traders expect the Fed's rate to go from about {rates['now']}% now to about "
@@ -2150,10 +2156,10 @@ def ai_outlook(d):
         "quotes. Never say the same thing twice. Write numbers as digits.\n"
         "Return ONLY JSON in this shape:\n"
         '{"kicker": "<topic, 1-3 words>", "headline": "<the most important thing ahead, max 11 words>", '
-        '"ids": [<numbers of the stories the headline uses, or empty if it is about a date>], '
+        '"uses": [<labels of the stories and dates the headline is about, like "S2" or "D0">], '
         '"deck": "<1-2 sentences: the main point>", '
         '"body": ["<what is known so far, 2-3 sentences>", "<paragraph starting with Why it matters:, 1-2 sentences>"], '
-        '"sections": [{"ids": [<numbers of the stories used>], "dates": [<numbers of the dates used>], '
+        '"sections": [{"uses": [<labels of the stories and dates this section is about>], '
         '"title": "<max 9 words>", '
         '"text": "<2-3 sentences: what is coming and why it matters for markets>"}]}\n'
         "Write 3-5 sections on different topics. Each one must use at least one story or date. "
@@ -2161,9 +2167,14 @@ def ai_outlook(d):
         f"Today is {day_words(et_now().date().isoformat())}.\n{path}\n\nDATES AHEAD\n{dates or 'none listed'}\n\nSTORIES\n{lines}"
     )
     r = gemini_json(prompt, 2200, GEMINI_MODEL)
-    def known(ids, among=pool):
-        ids = [int(i) if isinstance(i, str) and i.isdigit() else i for i in (ids if isinstance(ids, list) else [ids])]
-        return [i for i in ids if isinstance(i, int) and 0 <= i < len(among)]
+    def used(part, *texts):
+        """The stories and dates a part names, keeping only stories its text is really about."""
+        labels = [x for x in part.get("uses") or [] if isinstance(x, str) and re.fullmatch(r"[SD]\d{1,2}", x)]
+        words = lambda *t: set(re.findall(r"[a-z]{4,}", " ".join(t).lower())) - COMMON_WORDS
+        about = words(*texts)
+        stories = [n for n in (int(x[1:]) for x in labels if x[0] == "S") if n < len(pool)
+                   and len(about & words(pool[n]["title"], pool[n]["text"])) >= 2]
+        return stories, [n for n in (int(x[1:]) for x in labels if x[0] == "D") if n < len(events)]
     def sources(ids):
         return list({s["link"]: s for i in ids for s in pool[i]["sources"]}.values())[:4]
     def checked(title, ids):
@@ -2172,14 +2183,17 @@ def ai_outlook(d):
     for s in r.get("sections") or []:
         if not isinstance(s, dict):
             continue
-        ids = known(s.get("ids"))
-        if (ids or known(s.get("dates"), events)) and _short(s.get("title"), 90) and _short(s.get("text"), 600):
-            sections.append({"title": checked(_short(s["title"], 90), ids), "text": _short(s["text"], 600), "sources": sources(ids)})
-    headline, deck, lead = _short(r.get("headline"), 120), _short(r.get("deck"), 320), known(r.get("ids"))
+        title, text = _short(s.get("title"), 90), _short(s.get("text"), 600)
+        ids, dates = used(s, title, text)
+        if (ids or dates) and title and text:
+            # With a date in it, the section is not only about the story, so its title may differ.
+            sections.append({"title": title if dates else checked(title, ids), "text": text, "sources": sources(ids)})
+    headline, deck = _short(r.get("headline"), 120), _short(r.get("deck"), 320)
+    lead, lead_dates = used(r, headline, deck, *(x for x in r.get("body") or [] if isinstance(x, str)))
     missing = [n for n, v in (("headline", headline), ("deck", deck), ("sections", sections)) if not v]
     if missing:
         raise IncompleteAnswer("no " + ", ".join(missing))
-    return {**d, "ai": True, "kicker": _short(r.get("kicker"), 40), "headline": checked(headline, lead),
+    return {**d, "ai": True, "kicker": _short(r.get("kicker"), 40), "headline": headline if lead_dates else checked(headline, lead),
             "deck": deck, "body": [p for p in (_short(x, 600) for x in r.get("body") or []) if p][:3],
             "sources": sources(lead), "sections": sections[:5]}
 
