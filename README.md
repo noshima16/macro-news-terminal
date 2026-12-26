@@ -17,10 +17,12 @@ Then open <http://localhost:8765>.
 
 ## Features
 
-- **Feed**: every story gets an impact score (0-100), a reason, tags and source links.
-  Filter by date, tag or impact, or search
-- **Daily Digest**: a 1-minute read with the short version, key numbers, top 5 stories and
-  what's coming up. New editions at 7:30am and 4:30pm US Eastern; the last 10 are kept
+- **Feed**: a news wire, newest first: time, headline, topic tags (`FED`, `ENR`, `TECH`...) and
+  the assets it may move. **Top** shows the biggest stories only. Filter by date, tag, impact
+  or asset, or search
+- **Daily Digest**: a small newspaper with a lead story and photo, short sections, "Also notable",
+  what your radar caught, and "What moved" across about 45 markets. New editions at 7:30am and
+  4:30pm US Eastern; the last 10 are kept
 - **Portfolio**: type in your stocks to see their worth, gain or loss, news and upcoming
   earnings. Saved only in your browser, never on the server
 - **Earnings**: who reports in the next 7 trading days, with expected and actual profit per share
@@ -37,7 +39,11 @@ Then open <http://localhost:8765>.
    calendar, and adds the assets it expects to move (e.g. `Nasdaq +2`, scale -3 to +3).
 
 Scores are estimates, not trading advice. In the digest, prices, links and events come from
-the app's own data; the AI only writes the explanations.
+the app's own data; the AI only writes the explanations. Photos are free-to-use pictures from
+Wikimedia Commons, with credit.
+
+"What moved" shows sigma (σ): today's move divided by that market's normal daily move over
+3 months. Around 1 is normal, 2 or more is a big day.
 
 ## Command functions (type in the `CMD` bar, press Enter / `<GO>`)
 
@@ -54,7 +60,7 @@ the app's own data; the AI only writes the explanations.
 | `MOV` / `MOST` | Top mega-cap gainers & losers on the day |
 | `WEI` | World equity indices (global monitor) |
 | `ECO` | Economic calendar for the week (US + high-impact global) |
-| `TOP` / `N` | All news &nbsp;·&nbsp; `HOT` — hot only &nbsp;·&nbsp; `MKT` — market sentiments |
+| `TOP` / `N` | All news &nbsp;·&nbsp; `HOT` — biggest stories &nbsp;·&nbsp; `MKT` — stock market news |
 | `CN sym` | Company news for a ticker |
 | `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab (also `ENERGY`) |
 | `W` / `ADD sym` · `DEL sym` | Watchlist add / remove |
@@ -71,6 +77,8 @@ Edit the top of `market_news.py`:
 - `HOT_TERMS` — tune which headlines get flagged
 - `REFRESH_FAST` / `REFRESH_SLOW` — how often feeds are re-pulled
 - `IMPACT_RULES`, `TAG_RULES` — tune the scores and tags
+- `MOVE_GROUPS` — markets shown in "What moved"
+- `RADAR_TOPICS` — topics the digest watches for you
 - `DIGEST_AM`, `DIGEST_PM` — when digests are made (US Eastern time)
 
 Optional environment variables:
