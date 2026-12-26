@@ -2493,6 +2493,8 @@ function dayName(iso){
   const [y,m,d] = iso.split('-').map(Number);
   return new Date(y,m-1,d).toLocaleDateString([], {weekday:'long', month:'short', day:'numeric'});
 }
+/* 'Tuesday' only if it's this coming one; otherwise the date, like 'Jan 5'. */
+function shortDay(iso){ return dayName(iso).split(', ')[iso > etDate(6) ? 1 : 0]; }
 const WHEN = {before:'Before open', after:'After close'};
 function eps(v){ return v==null ? '—' : (v<0?'−$':'$')+Math.abs(v).toFixed(2); }
 function mySymbols(){ return new Set(PF.map(p=>p.s).concat(WATCH)); }
@@ -2505,7 +2507,7 @@ function biggest(rows){
 function renderEarnStrip(){
   const big = biggest(comingEarnings());
   document.getElementById('earnstrip').innerHTML = big.slice(0,3).map(r=>
-    `<div class="ev"><time>${esc(dayName(r.date).split(',')[0])}</time><button class="tk" onclick="loadChart('${escA(r.symbol)}')">${esc(r.symbol)}</button>
+    `<div class="ev"><time>${esc(shortDay(r.date))}</time><button class="tk" onclick="loadChart('${escA(r.symbol)}')">${esc(r.symbol)}</button>
       <span class="cut">${r.name===r.symbol?'':esc(r.name)}</span><span class="c">${r.est!=null?'expected '+eps(r.est):''}</span></div>`).join('')
     || `<div class="one">${EARN.length ? 'No big companies report in the next few days.' : 'Earnings list not available right now.'}</div>`;
 }
