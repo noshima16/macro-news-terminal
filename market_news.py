@@ -1740,7 +1740,7 @@ PAGE = r"""<!DOCTYPE html>
   }
   *{box-sizing:border-box}
   html,body{height:100%}
-  body{margin:0;background:var(--bg);color:var(--text);display:flex;overflow:hidden;
+  body{height:100dvh;margin:0;background:var(--bg);color:var(--text);display:flex;overflow:hidden;
     font:14px/1.45 Inter,"Segoe UI",system-ui,-apple-system,sans-serif}
   button,input,select{font:inherit;color:inherit}
   button{cursor:pointer}
@@ -1962,9 +1962,14 @@ PAGE = r"""<!DOCTYPE html>
     .clock{display:none}
     .row,.rowhead{grid-template-columns:84px minmax(0,1fr) 120px 130px}
   }
-  @media(max-width:760px){
-    body{flex-direction:column}
-    .side{flex:none;flex-direction:row;align-items:center;padding:0 6px;overflow-x:auto;border-right:0;
+  /* Phones (either way up): the whole page scrolls, like a normal website. On
+     bigger screens the page stays put and the lists inside it scroll. */
+  @media(max-width:760px),(max-height:500px){
+    html,body{height:auto}
+    body{display:block;overflow:visible}
+    .main,.page.on,.feedwrap{display:block}
+    .scroll,.pbody{overflow:visible}
+    .side{position:sticky;top:0;z-index:20;flex-direction:row;align-items:center;padding:0 6px;overflow-x:auto;border-right:0;
       border-bottom:1px solid var(--border);scrollbar-width:none}
     .side .brand,.side .navh{display:none}
     .side .bottom{margin:0;padding:0}
@@ -1991,13 +1996,14 @@ PAGE = r"""<!DOCTYPE html>
     .r-time{grid-column:1;grid-row:1;display:flex;gap:8px} .r-time b{font-size:11.5px}
     .r-imp{grid-column:2;grid-row:1;justify-content:flex-end} .r-imp .as{display:none}
     .r-main{grid-column:1 / -1} .r-tags{grid-column:1 / -1}
-    #newpill{top:6px}
+    #newpill{position:fixed;top:56px}
+    .ecoday{top:44px;z-index:1}
     .nums{grid-template-columns:1fr 1fr}
     .dg h2{font-size:21px}
-    #page-markets{overflow:auto}
-    .grid{display:block;flex:none;background:none}
-    .grid .panel{height:300px;border-bottom:1px solid var(--border)}
-    #p-bottom{display:block}
+    .grid{display:flex;flex-direction:column;background:none}
+    .grid .panel{overflow:visible;border-bottom:1px solid var(--border)}
+    #p-chart{height:320px} .chartbody{overflow:hidden}
+    #p-bottom{display:block} #p-mini{order:3}
     .movgrid{grid-template-columns:1fr} .ecovals{display:none}
   }
   @media(prefers-reduced-motion:no-preference){ .row.fresh{animation:fl 1.6s ease-out} @keyframes fl{0%{background:#24375c}} }
@@ -2138,13 +2144,21 @@ let PAGE_NOW = '';
 const TITLES = {feed:'Feed', digest:'Daily Digest', markets:'Charts', movers:'Movers',
   world:'World Indices', calendar:'Events',
   portfolio:'Portfolio', earnings:'Earnings'};
+const PHONE = matchMedia('(max-width:760px),(max-height:500px)');   // same as the CSS
+function scroller(){ return PHONE.matches ? document.scrollingElement : document.querySelector('.page.on .scroll'); }
+function scrollTop0(){ const el = scroller(); if(el) el.scrollTop = 0; }
 function showPage(name){
+  const moved = PAGE_NOW !== name;
   PAGE_NOW = name;
   const el = document.getElementById('page-'+name) || document.getElementById('page-screen');
   document.querySelectorAll('.page').forEach(p=>p.classList.toggle('on', p===el));
   document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('on', n.dataset.page===name));
   const nav = document.querySelector('.nav.on');
-  if(nav) nav.scrollIntoView({block:'nearest', inline:'center'});    // phone menu scrolls sideways
+  if(nav && PHONE.matches){                  // the phone menu scrolls sideways
+    const side = nav.parentElement;
+    side.scrollLeft = nav.offsetLeft - (side.clientWidth - nav.offsetWidth)/2;
+  }
+  if(moved && PHONE.matches) scrollTop0();   // phones share one scroll position
   document.getElementById('ptitle').textContent = TITLES[name];
   if(name==='markets'){ drawChart(); renderMini(); }
 }
@@ -2214,7 +2228,7 @@ async function openDigest(key, polls){
   if(!polls){
     showPage('digest');
     el.innerHTML = '<div class="spin">Getting your digest…</div>';
-    el.parentElement.scrollTop = 0;
+    scrollTop0();
   }
   let r;
   try{ r = await (await fetch('/api/digest'+(key?'?key='+encodeURIComponent(key):''))).json(); }
@@ -2268,12 +2282,12 @@ function renderMini(){
 let NEW_SINCE = Date.now()/1000;
 function renderNewPill(){
   const n = (DATA.items||[]).filter(i=>i.first_seen > NEW_SINCE).length;
-  const list = document.getElementById('list'), pill = document.getElementById('newpill');
-  if(list.scrollTop < 40 && PAGE_NOW==='feed'){ NEW_SINCE = Date.now()/1000; pill.classList.add('hidden'); return; }
+  const pill = document.getElementById('newpill');
+  if(PAGE_NOW==='feed' && scroller().scrollTop < 40){ NEW_SINCE = Date.now()/1000; pill.classList.add('hidden'); return; }
   pill.textContent = `↑ ${n} new`;
   pill.classList.toggle('hidden', !n);
 }
-function showNew(){ setTab('All'); document.getElementById('list').scrollTop = 0; renderNewPill(); }
+function showNew(){ setTab('All'); scrollTop0(); renderNewPill(); }
 
 /* ---------------- chart ---------------- */
 let CHART = {symbol:'NQ=F', range:'1d', data:null, init:false};
@@ -2959,7 +2973,8 @@ function renderTabs(){
 }
 function pickTab(n){
   activeCat = [TOP_TAB, "All", ...DATA.categories, ENERGY_TAB][n]; hotOnly = false;
-  document.getElementById('list').scrollTop = 0; render();
+  if(!PHONE.matches) scrollTop0();
+  render();
 }
 
 /* ---------------- symbol filter (news-by-ticker) ---------------- */
