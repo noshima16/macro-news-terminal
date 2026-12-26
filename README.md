@@ -1,11 +1,11 @@
 # Macro News Terminal
 
-A Koyfin-style dark macro-news aggregator focused on **NASDAQ / S&P 500**.
-Single Python file, **zero dependencies** (stdlib only), no API keys.
+A dark macro-news terminal focused on **NASDAQ / S&P 500**. It scores each story
+for market impact, says why in plain English, and writes a short daily digest.
+Single Python file, **zero dependencies** (stdlib only). No API keys required.
 
 It pulls free public RSS feeds (CNBC, MarketWatch, Yahoo Finance, Investing.com,
-Nasdaq, and the Federal Reserve), dedupes and sorts them by recency, and flags
-headlines that mention key macro/index terms (S&P 500, Fed, CPI, rates, yields…).
+Nasdaq, and the Federal Reserve) and groups headlines about the same event.
 
 ## Run locally
 
@@ -17,19 +17,33 @@ Then open <http://localhost:8765>.
 
 ## Features
 
-- Category tabs: Macro · Fed · Markets · Tech · Finance, plus a 🔥 Hot filter
-- Live headline search
-- Auto-refresh (backend every 3 min, UI every 60 s)
-- Click-through to the source article
-- Bloomberg-style command line (`CMD <GO>`) with function mnemonics
+- **Feed**: every story gets an impact score (0-100), a reason, tags and source links.
+  Filter by date, tag or impact, or search
+- **Daily Digest**: a 1-minute read with the short version, key numbers, top 5 stories and
+  what's coming up. New editions at 7:30am and 4:30pm US Eastern; the last 10 are kept
+- **Charts**: chart, watchlist, macro board, world indices and sector heatmap
+- **Movers**, **World Indices** and an economic **Events** calendar
+- Price alerts and hot-headline alerts
+- Refreshes by itself (feeds every 1-5 min, screen every 30 s)
+
+### How scoring works
+
+1. Rules score every headline instantly, for free (topic, big-move words, how many
+   publishers cover it; opinion and stock-tip articles score lower).
+2. With a `GEMINI_API_KEY`, AI re-scores the strongest stories using live prices and the
+   calendar, and adds the assets it expects to move (e.g. `Nasdaq +2`, scale -3 to +3).
+
+Scores are estimates, not trading advice. In the digest, prices, links and events come from
+the app's own data; the AI only writes the explanations.
 
 ## Command functions (type in the `CMD` bar, press Enter / `<GO>`)
 
-Terminal-authentic mnemonics, Bloomberg-style:
 
 | Code | Action |
 |------|--------|
 | `SYMBOL` | Load chart + news (e.g. `AAPL`, `NQ`, `SPX`, `BTC`) |
+| `DIG` | Daily digest |
+| `IMP` | Top impact news |
 | `GP sym` | Graph price for a symbol |
 | `DES` / `Q sym` | Quote & description card |
 | `MOV` / `MOST` | Top mega-cap gainers & losers on the day |
@@ -37,7 +51,7 @@ Terminal-authentic mnemonics, Bloomberg-style:
 | `ECO` | Economic calendar for the week (US + high-impact global) |
 | `TOP` / `N` | All news &nbsp;·&nbsp; `HOT` — hot only &nbsp;·&nbsp; `MKT` — market sentiments |
 | `CN sym` | Company news for a ticker |
-| `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab |
+| `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab (also `ENERGY`) |
 | `W` / `ADD sym` · `DEL sym` | Watchlist add / remove |
 | `ALRT sym price` | Set a price alert (e.g. `ALRT NQ 30500`) |
 | `HELP` | Full function menu |
@@ -50,7 +64,16 @@ Edit the top of `market_news.py`:
 
 - `FEEDS` — add/remove RSS sources
 - `HOT_TERMS` — tune which headlines get flagged
-- `REFRESH_SECONDS` — how often feeds are re-pulled
+- `REFRESH_FAST` / `REFRESH_SLOW` — how often feeds are re-pulled
+- `IMPACT_RULES`, `TAG_RULES` — tune the scores and tags
+- `DIGEST_AM`, `DIGEST_PM` — when digests are made (US Eastern time)
+
+Optional environment variables:
+
+- `GEMINI_API_KEY` — free key from <https://aistudio.google.com/apikey>. Turns on AI scores,
+  AI digests and article summaries
+- `FINNHUB_API_KEY` — free key from <https://finnhub.io/register>. Adds news per company
+- `CACHE_FILE` — where scores and digests are saved (default `.terminal_cache.json`)
 
 ## Deploy (free)
 
