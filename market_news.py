@@ -1486,7 +1486,14 @@ def _market_context():
 
 
 def gemini_json(prompt, max_tokens, model):
-    txt = gemini_generate(prompt, max_tokens, model=model, as_json=True)
+    for wait in (5, 15, None):
+        try:
+            txt = gemini_generate(prompt, max_tokens, model=model, as_json=True)
+            break
+        except urllib.error.HTTPError as e:
+            if e.code != 503 or wait is None:       # 503: Google is busy for a moment
+                raise
+            time.sleep(wait)
     return json.loads(re.sub(r"^```(?:json)?|```$", "", txt.strip()).strip())
 
 
