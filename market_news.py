@@ -1222,18 +1222,16 @@ def gemini_summarize(title, article, blurb):
     """Stream a summary. Without the article, the AI may only use the headline and blurb."""
     source = (f"Article:\n{article}" if article else
               f"Feed text: {blurb or 'none'}\n\nThe article itself is not available. Use only what the "
-              "headline and feed text say. Do not guess facts, numbers or causes. If the cause is not "
-              "given, write \"Not given in the headline.\" Do not mention missing text elsewhere.")
+              "headline and feed text say, even if that makes only one sentence. Do not guess facts, "
+              "numbers or causes, and do not mention missing text.")
     prompt = (
-        "Explain this news to someone who wants to know what it means for the broader market: "
+        "Give a brief summary of this news to someone who follows the broader market: "
         "stocks in the US and other countries, bonds, currencies, oil, gold and crypto. Use short "
         "sentences and simple everyday English. Explain any finance word in a few words. "
-        "Use EXACTLY this structure and headings, in plain text:\n"
+        "Use EXACTLY this structure, in plain text:\n"
         "Overall: <Bullish|Bearish|Mixed|Little effect>\n"
-        "What happened:\n"
-        "- 2-3 bullet points with the key facts and numbers.\n"
-        "Why it's happening: one or two sentences on the cause.\n"
-        "Why it matters: one or two sentences on what this may mean for the broader market.\n"
+        "<The summary: one paragraph of 2-3 short sentences, max 50 words, with the main point first "
+        "and only the most important numbers. No heading and no bullet points.>\n"
         "Who feels it:\n"
         "- <market> | <up|down> | <why, max 12 words>\n"
         "Under Who feels it, list 1-5 markets this news could really push, strongest first. Choose from: "
@@ -3226,8 +3224,7 @@ function renderSummary(text){
       return `<p class="feel"><b>${esc(mk[1])}</b><span class="${up?'up':'down'}">${up?'▲ up':'▼ down'}</span><span>${esc(mk[3])}</span></p>`;
     }
     if(/^[\*\-•]/.test(l)) return '<p class="li">'+esc(l.replace(/^[\*\-•]\s*/,''))+'</p>';
-    const m = l.match(/^([A-Za-z][^:]{2,28}:)(.*)$/);
-    if(m) return '<p><strong>'+esc(m[1])+'</strong>'+esc(m[2])+'</p>';
+    if(/^who feels it:$/i.test(l)) return '<p><strong>'+esc(l)+'</strong></p>';
     return '<p>'+esc(l)+'</p>';
   }).join('');
 }
