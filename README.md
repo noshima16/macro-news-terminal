@@ -84,7 +84,7 @@ panel), narrower windows (icon menu, panel as a drawer) and phones (bar at the b
 | `TOP` / `N` | All news &nbsp;·&nbsp; `HOT` — biggest stories &nbsp;·&nbsp; `MKT` — stock market news |
 | `CN sym` | Company news for a ticker |
 | `MACRO` / `FED` / `TECH` / `FIN` | Jump to a news tab (also `ENERGY`, `FUT`) |
-| `W` / `ADD sym` · `DEL sym` | Watchlist add / remove |
+| `W` / `ADD sym` · `DEL sym` | Watchlist add / remove. Stocks and ETFs; `ADD CSPX` finds `CSPX.L` in London by itself |
 | `ALRT sym price` | Set a price alert (e.g. `ALRT NQ 30500`) |
 | `HELP` | Full function menu |
 

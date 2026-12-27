@@ -2473,20 +2473,23 @@ class Handler(BaseHTTPRequestHandler):
             raw = (qs.get("symbols", [""])[0] or "")
             syms = [s.strip().upper() for s in raw.split(",") if s.strip()][:20]
             syms = [s for s in syms if SYMBOL_RE.match(s)]
-            out = []
+            out, unknown = [], []             # unknown: no such symbol, not just a failed try
             if syms:
                 with ThreadPoolExecutor(max_workers=8) as ex:
-                    futs = [ex.submit(cached_quote, s) for s in syms]
+                    futs = {ex.submit(cached_quote, s): s for s in syms}
                     for fut in as_completed(futs):
                         try:
                             q = fut.result()
                             if q:
                                 out.append(q)
+                        except urllib.error.HTTPError as e:
+                            if e.code == 404:
+                                unknown.append(futs[fut])
                         except Exception:
                             pass
                 order = {s: i for i, s in enumerate(syms)}
                 out.sort(key=lambda q: order.get(q["symbol"], 99))
-            self._send(200, json.dumps({"quotes": out}))
+            self._send(200, json.dumps({"quotes": out, "unknown": unknown}))
         elif self.path.startswith("/api/symbolnews"):
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             symbol = (qs.get("symbol", [""])[0] or "").strip().upper()
@@ -3443,6 +3446,9 @@ async function loadChart(sym, rng){
     const r = await fetch('/api/chart?symbol='+encodeURIComponent(CHART.symbol)+'&range='+CHART.range);
     const d = await r.json();
     if(d.error || !d.candles || !d.candles.length){
+      const asked = CHART.symbol, f = await findSymbol(asked);
+      if(CHART.symbol!==asked) return;
+      if(f.place) return loadChart(f.s);
       CHART.data = null; drawChart();
       msg.textContent = d.error || ('No chart data for '+CHART.symbol);
       document.getElementById('chart-title').textContent = '';
@@ -3596,19 +3602,35 @@ async function loadWatch(){
   if(!WATCH.length && !ALARMS.some(a=>!a.hit)){ WQ=[]; renderWatch(); return; }
   try{
     // Price alerts are checked even for symbols that are not on the watchlist.
-    const got = await fetchQuotes([...new Set(WATCH.concat(ALARMS.filter(a=>!a.hit).map(a=>a.sym)))]);
+    const unknown = [], got = await fetchQuotes([...new Set(WATCH.concat(ALARMS.filter(a=>!a.hit).map(a=>a.sym)))], unknown);
     if(Object.keys(got).length) WQ = Object.values(got);
+    repairWatch(unknown);
   }catch(e){}
   checkAlerts(); renderWatch();
 }
-function addWatch(s){
+async function addWatch(s){
   if(!s) return toast('Type a symbol, like ADD NVDA');
   s = (ALIASES[s.toUpperCase()] || s.toUpperCase());
   if(!PF_SYM.test(s)) return toast('That does not look like a symbol');
-  if(!WATCH.includes(s)){ WATCH.push(s); saveWatch(); toast(s+' added to your watchlist'); }
+  let f;
+  try{ f = await findSymbol(s); }catch(e){ return toast('Could not check '+s+'. Try again in a moment'); }
+  if(!f.q) return toast(`I couldn't find a price for ${s}. Check the symbol`);
+  if(WATCH.includes(f.s)) toast(f.s+' is already on your watchlist');
+  else{ WATCH.push(f.s); saveWatch(); toast(f.s+' added to your watchlist'+(f.place?` (sold in ${f.place})`:'')); }
   loadWatch();
 }
+/* Symbols added before the app could look them up: find the right one, once per visit. */
+const LOOKED_UP = new Set();
+async function repairWatch(unknown){
+  for(const s of unknown.filter(s=>WATCH.includes(s) && !LOOKED_UP.has(s))){
+    LOOKED_UP.add(s);
+    const f = await findSymbol(s).catch(()=>({}));
+    if(!f.place || !WATCH.includes(s)) continue;
+    WATCH = [...new Set(WATCH.map(x=>x===s ? f.s : x))]; saveWatch(); loadWatch();
+  }
+}
 function delWatch(s){
+  if(!WATCH.includes(s)) s = WATCH.find(x=>Object.keys(PLACES).some(e=>x===s+e)) || s;      // DEL CSPX removes CSPX.L
   WATCH = WATCH.filter(x=>x!==s); saveWatch(); toast(s+' removed from your watchlist'); loadWatch();
 }
 function alertsFor(sym){
@@ -3632,7 +3654,7 @@ async function setAlert(sym, price, dir){
   const p = parseFloat(String(price).replace(/[$,]/g,''));
   if(isNaN(p)) return toast('That price is not a number: '+price);
   let q = WQ.find(x=>x.symbol===sym);
-  try{ q = q || (await fetchQuotes([sym]))[sym]; }catch(e){}
+  try{ if(!q) ({s:sym, q} = await findSymbol(sym)); }catch(e){}
   if(!q || q.price==null) return toast('No price found for '+sym);
   dir = dir || (p < q.price ? 'below' : 'above');
   if(dir==='above' ? q.price>=p : q.price<=p) return toast(`${sym} is already ${dir} ${p}. It is at ${q.price}.`);
@@ -3738,13 +3760,24 @@ function usd(v){ return (v<0?'−':'')+Math.abs(v).toLocaleString('en-US',{style
 function signed(v){ return (v>0?'+':'')+usd(v); }
 function pct(v){ return (v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2)+'%'; }
 
-async function fetchQuotes(syms){
+async function fetchQuotes(syms, unknown){       // unknown: a list to fill with symbols that do not exist
   const out = {};
   for(let i=0; i<syms.length; i+=20){       // the server takes 20 at a time
     const r = await fetch('/api/quotes?symbols='+encodeURIComponent(syms.slice(i,i+20).join(',')));
-    ((await r.json()).quotes||[]).forEach(q=>{ out[q.symbol] = q; });
+    const d = await r.json();
+    (d.quotes||[]).forEach(q=>{ out[q.symbol] = q; });
+    if(unknown) unknown.push(...(d.unknown||[]));
   }
   return out;
+}
+/* Brokers show "CSPX", but the price source needs "CSPX.L" for a fund sold in London. */
+const PLACES = {'.L':'London', '.AS':'Amsterdam', '.DE':'Germany', '.PA':'Paris', '.MI':'Milan', '.SW':'Switzerland'};
+async function findSymbol(s){
+  const unknown = [], q = (await fetchQuotes([s], unknown))[s];
+  if(q || !unknown.includes(s) || !/^[A-Z0-9]{2,6}$/.test(s)) return {s, q};
+  const all = await fetchQuotes(Object.keys(PLACES).map(e=>s+e));
+  const end = Object.keys(PLACES).find(e=>all[s+e] && all[s+e].price!=null);
+  return end ? {s:s+end, q:all[s+end], place:PLACES[end]} : {s};
 }
 /* Some exchanges quote in cents or pence (GBp), not whole units. */
 const SUBUNIT = {GBp:'GBP', GBX:'GBP', ZAc:'ZAR', ILA:'ILS'};
@@ -3778,15 +3811,15 @@ async function savePosition(ev){
   if(!(n>0)) return msg('Shares must be a number above 0.');
   if(c!==null && !(c>=0)) return msg('The price you paid must be a number.');
   msg('Checking '+s+'…');
-  let q;
-  try{ q = (await fetchQuotes([s]))[s]; }catch(e){ return msg('Could not check the price. Try again in a moment.'); }
+  let q, place;
+  try{ ({s, q, place} = await findSymbol(s)); }catch(e){ return msg('Could not check the price. Try again in a moment.'); }
   if(!q || q.price==null) return msg(`I couldn't find a price for "${s}". Check the symbol (Nvidia is NVDA).`);
   const old = PF.find(p=>p.s===s);
   if(old) Object.assign(old, {n, c}); else PF.push({s, n, c});
   savePF();
   document.getElementById('pf-form').reset();
   document.getElementById('pf-go').textContent = 'Add stock';
-  msg(old ? s+' updated.' : s+' added.');
+  msg((old ? s+' updated' : s+' added')+(place?` (sold in ${place}, price in ${q.currency}).`:'.'));
   loadPortfolio();
 }
 function editPosition(s){
@@ -3961,8 +3994,7 @@ async function showQuote(sym){
   if(!sym) return toast('Type a symbol too, like Q AAPL');
   openPanel('Quote', sym, '<div class="spin">Loading '+esc(sym)+'…</div>');
   try{
-    const r = await fetch('/api/quotes?symbols='+encodeURIComponent(sym));
-    const q = ((await r.json()).quotes || [])[0];
+    const {q} = await findSymbol(sym);
     if(!q || q.price==null){
       document.getElementById('modal-body').innerHTML =
         '<div class="errmsg">No quote for '+esc(sym)+'.</div>'; return;
