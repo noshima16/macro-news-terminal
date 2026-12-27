@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: macro-news-terminal
+    name: athelstaneterminal
     runtime: python
     plan: free
     region: singapore   # non-EEA so Gemini's free tier works; closest region to Dubai

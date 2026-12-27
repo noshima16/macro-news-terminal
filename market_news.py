@@ -3057,6 +3057,8 @@ PAGE = r"""<!DOCTYPE html>
   <div class="mkt phone hidden" id="clock2"></div>
   <div class="tape" id="ticker" aria-label="Market prices"></div>
   <div class="note-bar hidden" id="offline" role="status"></div>
+  <div class="note-bar hidden" id="moved" role="status">This site has a new link: <b>athelstaneterminal.onrender.com</b>
+    <button class="btn" onclick="moveAway()">Go there with my data</button></div>
   <div class="note-bar hidden" id="fresh" role="status">There is a newer version of this page. <button class="btn" onclick="location.reload()">Refresh</button></div>
   <div class="work">
   <main class="main" id="content" tabindex="-1">
@@ -3165,6 +3167,42 @@ const VIEWS = {Macro:['FED','CBX','MAC','TRF','GEO','WAR','POL','BND'],
 let activeCat = 'All';        // newest first, like a news wire
 let query = "";
 const store = {get:k=>{ try{ return localStorage.getItem(k); }catch(e){ return null; } }, set:(k,v)=>{ try{ localStorage.setItem(k,v); }catch(e){} }};
+
+/* ---------------- moving to the new address ----------------
+   What you save lives in the browser, separately for each address. The old site sends it
+   along in the part of the link after "#", which never leaves the browser. */
+const OLD_HOST = 'macro-news-terminal.onrender.com', NEW_SITE = 'https://athelstaneterminal.onrender.com/';
+const oneOf = (...ok)=>v=>ok.includes(v) ? v : null;
+const listOf = one=>v=>{ const l = JSON.parse(v); return Array.isArray(l) ? JSON.stringify(l.slice(0,300).map(one).filter(Boolean)) : null; };
+const isSym = x=>typeof x==='string' && /^[A-Z0-9^.=\-]{1,12}$/.test(x);
+/* Only these are moved, and only if they look right: anyone could make such a link. */
+const MOVABLE = {
+  mt_portfolio: listOf(p=>p && isSym(p.s) && p.n>0 && isFinite(p.n) ? {s:p.s, n:+p.n, c:typeof p.c==='number' && p.c>=0 ? p.c : null} : null),
+  mt_watchlist: listOf(x=>isSym(x) ? x : null),
+  mt_alerts: listOf(a=>a && isSym(a.sym) && typeof a.p==='number' && isFinite(a.p) && ['above','below'].includes(a.dir) ? {sym:a.sym, p:a.p, dir:a.dir, hit:!!a.hit} : null),
+  mt_theme: oneOf('dark','light','system'), mt_size: oneOf('normal','large'), mt_side: oneOf('min','full'), mt_intel: oneOf('on','off'),
+  mt_next_hidden: oneOf('0','1'), mt_news_alerts: oneOf('0','1'),
+  ...Object.fromEntries(['mt_sec_off','mt_sec_order','mt_sec_shut'].map(k=>[k, listOf(x=>/^[a-z]{1,20}$/.test(x) ? x : null)]))
+};
+function movable(from){
+  const out = {};
+  Object.keys(MOVABLE).forEach(k=>{ const v = from(k); if(typeof v!=='string') return;
+    try{ const ok = MOVABLE[k](v); if(ok!==null) out[k] = ok; }catch(e){} });
+  return out;
+}
+function moveAway(){ location.href = NEW_SITE + '#move=' + encodeURIComponent(JSON.stringify(movable(store.get))); }
+let MOVED_IN = false;
+(()=>{
+  document.getElementById('moved').classList.toggle('hidden', location.hostname!==OLD_HOST);
+  if(!location.hash.startsWith('#move=')) return;
+  let got = {};
+  try{ const d = JSON.parse(decodeURIComponent(location.hash.slice(6))); got = movable(k=>d[k]); }catch(e){}
+  history.replaceState(null, '', location.pathname);
+  if(!Object.keys(got).length) return;
+  const n = k=>got[k] ? JSON.parse(got[k]).length : 0;
+  if(!confirm(`Bring over your saved data?\n\nPortfolio: ${n('mt_portfolio')}\nWatchlist: ${n('mt_watchlist')}\nPrice alerts: ${n('mt_alerts')}\nAnd your settings.\n\nThis replaces what is saved on this site.`)) return;
+  Object.keys(got).forEach(k=>store.set(k, got[k])); MOVED_IN = true;
+})();
 function icon(id){ return `<svg class="ic" aria-hidden="true"><use href="#g-${id}"/></svg>`; }
 let RENDERED = [];   // the currently-rendered item list (for click-to-summarize)
 
@@ -4671,6 +4709,7 @@ function resetLook(){ ['mt_theme','mt_size','mt_side','mt_intel','mt_sec_off','m
 layout(); drawIntel(); drawBell(); alarmsChanged(); renderTicker(); renderClock();
 showPage('feed');
 load(); loadEcoStrip(); loadEarnings();
+if(MOVED_IN){ applyTheme(); toast('Your saved data is here now'); }
 setInterval(loadEarnings, 600000);
 setInterval(()=>{ if(PAGE_NOW==='portfolio') loadPortfolio(); }, 45000);
 setInterval(()=>{ if(!ECO.length) loadEcoStrip(); }, 60000);
