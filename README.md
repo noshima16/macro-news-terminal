@@ -26,7 +26,9 @@ Then open <http://localhost:8765>.
 - **Outlook**: what to watch next, how far each market may move in a day, and the interest rate path
   traders expect from the Fed
 - **Portfolio**: type in your stocks to see their worth, gain or loss, news and upcoming
-  earnings. Saved only in your browser, never on the server
+  earnings. Saved in your browser, or in your account if you sign in
+- **Sign in with Google** (optional): your portfolio, watchlist, alerts, colors and text size on all your
+  devices. Stored in Supabase, where each person can only read their own row
 - **Earnings**: who reports in the next 7 trading days, with expected and actual profit per share
 - **Charts**: chart, watchlist, macro board, world indices and sector heatmap
 - **Events**: the reports and central bank decisions that can move markets, for the next month,

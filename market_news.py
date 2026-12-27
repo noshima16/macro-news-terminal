@@ -2528,7 +2528,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path.startswith("/api/refresh"):
             threading.Thread(target=refresh, daemon=True).start()
             self._send(200, json.dumps({"ok": True}))
-        elif self.path == "/" or self.path.startswith("/index"):
+        elif self.path.split("?")[0] == "/" or self.path.startswith("/index"):
             self._send(200, PAGE.replace("{{PAGE_ID}}", PAGE_ID), "text/html")
         else:
             self._send(404, json.dumps({"error": "not found"}))
@@ -2880,6 +2880,8 @@ PAGE = r"""<!DOCTYPE html>
   .bar{display:inline-block;width:50px;height:5px;background:var(--line);margin-right:7px;vertical-align:middle;overflow:hidden} .bar i{display:block;height:100%;background:var(--accent)}
   .set{display:flex;align-items:center;gap:14px;padding:10px 0;border-bottom:1px solid var(--line)} .set>div:first-of-type{flex:1;min-width:0} .set small{display:block;color:var(--muted);font-size:var(--f2)}
   .set .older{flex-wrap:nowrap} .set .ibtn:disabled{opacity:.3;cursor:default}
+  .gbtn{display:inline-flex;align-items:center;gap:10px;height:40px;padding:0 14px;border-radius:var(--r);background:#fff;color:#1f1f1f;border:1px solid #747775;font-weight:500;white-space:nowrap}
+  .gbtn:hover{background:#f2f2f2} .gbtn svg{width:18px;height:18px}
   .set input[type=checkbox]{width:16px;height:16px;accent-color:var(--accent)}
   .help{display:grid;grid-template-columns:minmax(110px,190px) minmax(0,1fr);gap:0 16px} .help>*{padding:5px 0;border-bottom:1px solid var(--line)} .help>:nth-child(odd){font:500 var(--f2)/1.6 var(--mono)} .help>:nth-child(even){color:var(--soft)}
   @container main (max-width:760px){ table.pf :is(th,td):nth-child(8){display:none} table.pf :is(th,td){padding-left:6px;padding-right:6px} }
@@ -3015,6 +3017,8 @@ PAGE = r"""<!DOCTYPE html>
   <symbol id="g-nexti" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
   <symbol id="g-upi" viewBox="0 0 24 24"><path d="m5 15 7-7 7 7"/></symbol>
   <symbol id="g-x" viewBox="0 0 24 24"><path d="m5.500 5.500 13 13M18.500 5.500l-13 13"/></symbol>
+  <symbol id="g-user" viewBox="0 0 24 24"><circle cx="12" cy="8.500" r="4"/><path d="M4.500 20c.8-4 3.800-5.500 7.500-5.500s6.700 1.500 7.500 5.500"/></symbol>
+  <symbol id="g-google" viewBox="0 0 48 48"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></symbol>
   <symbol id="g-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
 </defs></svg>
 <a class="skip" href="#content">Skip to content</a>
@@ -3051,6 +3055,7 @@ PAGE = r"""<!DOCTYPE html>
     <div class="icons">
       <button class="ibtn" onclick="showAlerts()" title="Alerts" aria-label="Alerts"><svg class="ic"><use href="#g-bell"/></svg><i id="alcount" class="hidden"></i></button>
       <button class="ibtn" onclick="toggleTheme()" title="Switch light or dark" aria-label="Switch light or dark"><svg class="ic i-sun"><use href="#g-sun"/></svg><svg class="ic i-moon"><use href="#g-moon"/></svg></button>
+      <button class="ibtn hidden" id="acctbtn" onclick="showSettings()" title="Your account" aria-label="Your account"><svg class="ic"><use href="#g-user"/></svg></button>
       <button class="ibtn panelbtn" id="panelbtn" onclick="toggleIntel()" title="Market panel ( ] )" aria-label="Market panel"><svg class="ic"><use href="#g-pright"/></svg></button>
     </div>
   </header>
@@ -3166,20 +3171,25 @@ const VIEWS = {Macro:['FED','CBX','MAC','TRF','GEO','WAR','POL','BND'],
   Equities:['TECH','BNK','EAR','CORP','IDX'], Energy:['ENR']};
 let activeCat = 'All';        // newest first, like a news wire
 let query = "";
-const store = {get:k=>{ try{ return localStorage.getItem(k); }catch(e){ return null; } }, set:(k,v)=>{ try{ localStorage.setItem(k,v); }catch(e){} }};
+const store = {get:k=>{ try{ return localStorage.getItem(k); }catch(e){ return null; } }, set:(k,v)=>{ try{ localStorage.setItem(k,v); }catch(e){} saved(k); },
+  del:k=>{ try{ localStorage.removeItem(k); }catch(e){} saved(k); }};
+/* What follows you to your other devices when you are signed in (see "your account"). */
+const SYNCED = ['mt_portfolio','mt_watchlist','mt_alerts','mt_theme','mt_size','mt_sec_off','mt_sec_order'];
+let AUTH = null, GOOGLE_ON = false, SYNC_T = null, SYNC_STATE = '';
+function saved(k){ if(AUTH && SYNCED.includes(k)){ clearTimeout(SYNC_T); SYNC_T = setTimeout(sync, 1200); } }
 
 /* ---------------- moving to the new address ----------------
    What you save lives in the browser, separately for each address. The old site sends it
    along in the part of the link after "#", which never leaves the browser. */
 const OLD_HOST = 'macro-news-terminal.onrender.com', NEW_SITE = 'https://athelstaneterminal.onrender.com/';
 const oneOf = (...ok)=>v=>ok.includes(v) ? v : null;
-const listOf = one=>v=>{ const l = JSON.parse(v); return Array.isArray(l) ? JSON.stringify(l.slice(0,300).map(one).filter(Boolean)) : null; };
+const listOf = one=>v=>{ const l = JSON.parse(v); return Array.isArray(l) ? JSON.stringify(l.slice(0,1000).map(one).filter(Boolean)) : null; };
 const isSym = x=>typeof x==='string' && /^[A-Z0-9^.=\-]{1,12}$/.test(x);
 /* Only these are moved, and only if they look right: anyone could make such a link. */
 const MOVABLE = {
   mt_portfolio: listOf(p=>p && isSym(p.s) && p.n>0 && isFinite(p.n) ? {s:p.s, n:+p.n, c:typeof p.c==='number' && p.c>=0 ? p.c : null} : null),
   mt_watchlist: listOf(x=>isSym(x) ? x : null),
-  mt_alerts: listOf(a=>a && isSym(a.sym) && typeof a.p==='number' && isFinite(a.p) && ['above','below'].includes(a.dir) ? {sym:a.sym, p:a.p, dir:a.dir, hit:!!a.hit} : null),
+  mt_alerts: listOf(a=>a && isSym(a.sym) && typeof a.p==='number' && isFinite(a.p) && ['above','below'].includes(a.dir) ? {sym:a.sym, p:a.p, dir:a.dir, hit:!!a.hit, ...(typeof a.at==='number' ? {at:a.at} : {})} : null),
   mt_theme: oneOf('dark','light','system'), mt_size: oneOf('normal','large'), mt_side: oneOf('min','full'), mt_intel: oneOf('on','off'),
   mt_next_hidden: oneOf('0','1'), mt_news_alerts: oneOf('0','1'),
   ...Object.fromEntries(['mt_sec_off','mt_sec_order','mt_sec_shut'].map(k=>[k, listOf(x=>/^[a-z]{1,20}$/.test(x) ? x : null)]))
@@ -3633,8 +3643,8 @@ let WATCH = JSON.parse(localStorage.getItem(WL_KEY)||'null')
          || ['NQ=F','ES=F','SPY','QQQ','AAPL','NVDA','MSFT','TSLA'];
 let ALARMS = JSON.parse(localStorage.getItem(AL_KEY)||'[]');
 let WQ = [];
-const saveWatch = ()=>localStorage.setItem(WL_KEY, JSON.stringify(WATCH));
-const saveAlarms = ()=>localStorage.setItem(AL_KEY, JSON.stringify(ALARMS));
+const saveWatch = ()=>store.set(WL_KEY, JSON.stringify(WATCH));
+const saveAlarms = ()=>store.set(AL_KEY, JSON.stringify(ALARMS));
 
 async function loadWatch(){
   if(!WATCH.length && !ALARMS.some(a=>!a.hit)){ WQ=[]; renderWatch(); return; }
@@ -3787,13 +3797,13 @@ function renderEarnings(){
   document.getElementById('screen').innerHTML = html;
 }
 
-/* ---------------- portfolio (saved only in this browser) ---------------- */
+/* ---------------- portfolio ---------------- */
 const PF_KEY = 'mt_portfolio';
 let PF = [];                 // [{s: symbol, n: shares, c: price paid or null}]
 try{ PF = JSON.parse(localStorage.getItem(PF_KEY)||'[]'); }catch(e){}
 let PQ = {}, PFNEWS = [], PF_LOADED = false;
 const PF_SYM = /^[A-Z0-9^.=\-]{1,12}$/;
-const savePF = ()=>localStorage.setItem(PF_KEY, JSON.stringify(PF));
+const savePF = ()=>store.set(PF_KEY, JSON.stringify(PF));
 function usd(v){ return (v<0?'−':'')+Math.abs(v).toLocaleString('en-US',{style:'currency',currency:'USD'}); }
 function signed(v){ return (v>0?'+':'')+usd(v); }
 function pct(v){ return (v>0?'+':v<0?'−':'')+Math.abs(v).toFixed(2)+'%'; }
@@ -3897,7 +3907,7 @@ function renderPortfolio(){
   const top = document.getElementById('pf-top'), body = document.getElementById('pf-body');
   if(!PF.length){
     top.innerHTML = '<p class="page-intro">Add the stocks you own to see what they are worth, how they are doing, and the news about them.</p>';
-    body.innerHTML = '<p class="note">Saved only in this browser. Nobody else can see it, and it won\'t show up on your other devices.</p>';
+    body.innerHTML = savedNote();
     return;
   }
   const rows = portfolioRows(), good = rows.filter(r=>r.ok), missing = rows.filter(r=>!r.ok);
@@ -3935,7 +3945,7 @@ function renderPortfolio(){
     + `<h3>News about your stocks</h3>` + (PFNEWS.map((i,n)=>{ const m = i.impact||NO_IMPACT;
         return `<button class="mini" onclick="openSummaryFor(PFNEWS[${n}])">${scoreChip(m.score,m.level)} ${esc(i.title)}<small>${timeAgo(i.ts)} ago · ${esc(i.source)}</small></button>`; }).join('')
       || '<p class="note">No news about your stocks in the last 3 days.</p>')
-    + '<p class="note">Saved only in this browser. Nobody else can see it, and it won\'t show up on your other devices.</p>';
+    + savedNote();
 }
 
 /* ---------------- command line ---------------- */
@@ -4683,7 +4693,7 @@ function renderAlerts(){
       return `<tr><td class="n"><b>${esc(a.sym)}</b></td><td>${a.dir==='above'?'Rises above':'Falls below'} <span class="num">${price(a.p)}</span></td><td class="v">${price(q&&q.price)}</td>
         <td class="w">${a.hit?'Reached'+(a.at?' '+whenTraded(a.at):''):'Watching'}</td><td class="x"><button onclick="delAlarm(${n})" title="Remove" aria-label="Remove alert">${icon('x')}</button></td></tr>`; }).join('')}</table>`
       : '<p class="note">No price alerts yet.</p>'}
-    <p class="note">Saved only in this browser. Prices can be delayed, so an alert can come a little late.</p>`;
+    <p class="note">Prices can be delayed, so an alert can come a little late.</p>${savedNote()}`;
 }
 async function addAlarm(ev){
   ev.preventDefault(); const f = ev.target; document.activeElement.blur();
@@ -4692,7 +4702,7 @@ async function addAlarm(ev){
 function showSettings(){
   const choice = (key, cur, list)=>`<div class="older">${list.map(([v,l])=>`<button class="chipbtn ${cur===v?'cur':''}" aria-pressed="${cur===v}" onclick="store.set('${key}','${v}');applyTheme();showSettings()">${l}</button>`).join('')}</div>`;
   const off = readList('mt_sec_off'), order = sectionOrder();
-  openScreen('settings', `<p class="page-intro">Saved in this browser. Nothing is sent anywhere.</p>
+  openScreen('settings', `${accountHtml()}
     <div class="set"><div>Colors</div>${choice('mt_theme', store.get('mt_theme')||'dark', [['dark','Dark'],['light','Light'],['system','Same as my device']])}</div>
     <div class="set"><div>Text size<small>Large is easier to read, but fits less on the screen</small></div>${choice('mt_size', store.get('mt_size')||'normal', [['normal','Normal'],['large','Large']])}</div>
     <div class="set"><div>News alerts<small>Price alerts are on the Alerts page</small></div><button class="chipbtn ${ALERTS?'on':''}" aria-pressed="${ALERTS}" onclick="toggleAlerts();showSettings()">${ALERTS?'On':'Off'}</button></div>
@@ -4704,11 +4714,199 @@ function showSettings(){
 }
 function showSection(k, on){ const off = readList('mt_sec_off').filter(x=>x!==k); store.set('mt_sec_off', JSON.stringify(on ? off : off.concat(k))); drawIntel(); }
 function moveSection(k, n){ const o = sectionOrder(), i = o.indexOf(k); o.splice(i,1); o.splice(i+n,0,k); store.set('mt_sec_order', JSON.stringify(o)); drawIntel(); showSettings(); }
-function resetLook(){ ['mt_theme','mt_size','mt_side','mt_intel','mt_sec_off','mt_sec_order','mt_sec_shut'].forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} }); applyTheme(); layout(); drawIntel(); showSettings(); }
+function resetLook(){ ['mt_theme','mt_size','mt_side','mt_intel','mt_sec_off','mt_sec_order','mt_sec_shut'].forEach(store.del); applyTheme(); layout(); drawIntel(); showSettings(); }
+
+/* ---------------- your account ----------------
+   Optional. Signing in with Google keeps one copy of SYNCED online, in a table where the database
+   only ever shows you your own row. The key below is meant to be public: it opens nothing by itself. */
+const SB = 'https://xbptfpdwzgganohwxrah.supabase.co', SB_KEY = 'sb_publishable_TgfSo9BcWL2lTaKamBkGFA_y6YjgWY5';
+const LISTS = {mt_portfolio:x=>x.s, mt_watchlist:x=>x, mt_alerts:x=>[x.sym,x.p,x.dir].join(' ')};
+const parse = (t, d)=>{ try{ return JSON.parse(t) || d; }catch(e){ return d; } };
+const here = ()=>movable(k=>SYNCED.includes(k) ? store.get(k) : null);
+AUTH = parse(store.get('mt_auth'), null);
+
+function savedNote(){
+  return `<p class="note">${AUTH ? 'Saved to your account, so it shows on every device where you sign in. Other visitors cannot see it.'
+    : 'Saved only in this browser. Nobody else can see it, and it won\'t show up on your other devices.' + (GOOGLE_ON ? ' <button class="link" onclick="signIn()">Sign in to see it everywhere</button>' : '')}</p>`;
+}
+const syncText = ()=>({saving:'Saving…', off:'Can\'t reach your account right now. Your changes are kept here and saved later.'}[SYNC_STATE] || 'Everything is saved.');
+function accountHtml(){
+  if(!AUTH) return GOOGLE_ON ? `<div class="set" id="acct"><div>Your account<small>Sign in to see your portfolio, watchlist, alerts, colors and text size on all your devices. This is optional</small></div>
+      <button class="gbtn" onclick="signIn()"><svg aria-hidden="true"><use href="#g-google"/></svg>Sign in with Google</button></div>`
+    : '<p class="page-intro">Saved in this browser. Nothing is sent anywhere.</p>';
+  return `<div class="set" id="acct"><div>Signed in as ${esc(AUTH.email||AUTH.name||'you')}<small id="acct-s" role="status">${syncText()}</small></div><button class="chipbtn" onclick="signOut()">Sign out</button></div>
+    <div class="set"><div>Delete my account<small>Removes your online copy. What is on this device stays here</small></div><button class="chipbtn" onclick="deleteAccount()">Delete</button></div>`;
+}
+function drawAccount(){
+  const b = document.getElementById('acctbtn'); b.classList.toggle('hidden', !AUTH && !GOOGLE_ON);
+  b.title = AUTH ? 'Your account' : 'Sign in'; b.setAttribute('aria-label', b.title); b.setAttribute('aria-pressed', !!AUTH);
+  if(PAGE_NOW==='settings') showSettings();
+  if(PAGE_NOW==='alerts') renderAlerts();
+  if(PAGE_NOW==='portfolio') renderPortfolio();
+}
+function syncState(s){ SYNC_STATE = s; const el = document.getElementById('acct-s'); if(el) el.textContent = syncText(); }
+
+class Gone extends Error {}                       // the sign-in is no longer valid
+async function sb(path, method, body, token, prefer){
+  const c = new AbortController(), t = setTimeout(()=>c.abort(), 15000);
+  try{
+    const r = await fetch(SB+path, {method:method||'GET', signal:c.signal, headers:{apikey:SB_KEY, ...(token ? {Authorization:'Bearer '+token} : {}),
+      ...(body ? {'Content-Type':'application/json'} : {}), ...(prefer ? {Prefer:prefer} : {})}, body:body ? JSON.stringify(body) : undefined});
+    return {status:r.status, ok:r.ok, d:await r.json().catch(()=>null)};
+  } finally { clearTimeout(t); }
+}
+/* One tab at a time, so two tabs never use the same sign-in ticket or save over each other. */
+const alone = (name, fn)=>navigator.locks ? navigator.locks.request(name, fn) : fn();
+function keepAuth(d){
+  const u = d.user||{}, m = u.user_metadata||{};
+  AUTH = {at:d.access_token, rt:d.refresh_token, exp:Date.now()/1000+(d.expires_in||3600), uid:u.id, email:u.email||'', name:m.full_name||m.name||''};
+  store.set('mt_auth', JSON.stringify(AUTH));
+}
+function ticket(force){
+  if(AUTH && !force && AUTH.exp-60 > Date.now()/1000) return Promise.resolve(AUTH.at);
+  const old = AUTH && AUTH.at;
+  return alone('mt_token', async()=>{
+    AUTH = parse(store.get('mt_auth'), null);
+    if(!AUTH) throw new Gone();
+    if(AUTH.at!==old && AUTH.exp-60 > Date.now()/1000) return AUTH.at;            // another tab just did it
+    const r = await sb('/auth/v1/token?grant_type=refresh_token', 'POST', {refresh_token:AUTH.rt});
+    if([400,401,403].includes(r.status)) throw new Gone();
+    if(!r.ok || !r.d.access_token) throw new Error('offline');
+    keepAuth(r.d); return AUTH.at;
+  });
+}
+async function account(path, method, body, prefer){
+  let r = await sb(path, method, body, await ticket(), prefer);
+  if(r.status===401) r = await sb(path, method, body, await ticket(true), prefer);
+  if(r.status===401) throw new Gone();
+  if(!r.ok && r.status!==409) throw new Error('offline');
+  return r;
+}
+
+const b64 = b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+async function signIn(){
+  const secret = b64(crypto.getRandomValues(new Uint8Array(48)));
+  store.set('mt_pkce', secret);
+  if(store.get('mt_pkce')!==secret) return toast('Your browser blocks saving, so signing in cannot work here');
+  const code = b64(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret)));
+  location.href = SB+'/auth/v1/authorize?provider=google&prompt=select_account&code_challenge_method=s256&code_challenge='+code
+    + '&redirect_to='+encodeURIComponent(location.origin+'/');
+}
+/* Google sends you back with ?code=… The code only works together with the secret this browser kept. */
+async function comeBack(){
+  const q = new URLSearchParams(location.search), h = new URLSearchParams(location.hash.slice(1)), code = q.get('code');
+  if(!code && !q.get('error') && !h.get('error')) return;
+  history.replaceState(null, '', location.pathname);
+  const secret = store.get('mt_pkce'); store.del('mt_pkce');
+  if(!code) return toast((q.get('error')||h.get('error'))==='access_denied' ? 'Sign-in was cancelled' : 'Sign-in did not work. Please try again');
+  if(!secret) return;                             // not a sign-in this browser started
+  try{
+    const r = await sb('/auth/v1/token?grant_type=pkce', 'POST', {auth_code:code, code_verifier:secret});
+    if(!r.ok || !r.d.access_token) throw 0;
+    const last = parse(store.get('mt_base'), null);
+    keepAuth(r.d);
+    if(last && last.uid!==AUTH.uid) forgetHere();                                // someone else was signed in here before
+    toast(await sync() ? 'You are signed in. Your data is saved to your account' : 'You are signed in');
+  }catch(e){ toast('Sign-in did not work. Please try again'); }
+}
+function forgetHere(){ ['mt_base', ...Object.keys(LISTS)].forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} }); reread(); }
+function leave(msg){ AUTH = null; GOOGLE_ON = true; clearTimeout(SYNC_T); store.del('mt_auth'); drawAccount(); if(msg) toast(msg); }
+
+/* Put together what changed here and what changed on your other devices since they last matched. */
+function mergeSaved(base, mine, theirs){
+  const out = {};
+  SYNCED.forEach(k=>{
+    const first = !base, b = first ? undefined : base[k], m = mine[k], t = theirs[k];
+    let v;
+    if(LISTS[k] && t===undefined) v = m;
+    else if(m===b || m===t) v = t;
+    else if(t===b && !(first && t!==undefined)) v = m;
+    else if(LISTS[k]){
+      const id = LISTS[k], map = j=>new Map(parse(j||'[]', []).map(x=>[id(x), x])), B = map(b), M = map(m), T = map(t), same = (x,y)=>JSON.stringify(x)===JSON.stringify(y);
+      const l = [];
+      T.forEach((x,i)=>{ if(!B.has(i)) l.push(x); else if(M.has(i)) l.push(same(M.get(i), B.get(i)) ? x : M.get(i)); });
+      M.forEach((x,i)=>{ if(!T.has(i) && !(B.has(i) && same(x, B.get(i)))) l.push(x); });
+      v = JSON.stringify(l);
+    }
+    else v = first ? t : m;
+    if(v!==undefined) out[k] = v;
+  });
+  return out;
+}
+const sameData = (a,b)=>SYNCED.every(k=>a[k]===b[k]);
+function reread(){
+  WATCH = parse(store.get(WL_KEY), null) || ['NQ=F','ES=F','SPY','QQQ','AAPL','NVDA','MSFT','TSLA'];
+  ALARMS = parse(store.get(AL_KEY), []); PF = parse(store.get(PF_KEY), []);
+  applyTheme(); drawIntel(); alarmsChanged(); renderWatch(); loadWatch();
+  if(PAGE_NOW==='portfolio'){ renderPortfolio(); loadPortfolio(); }
+  if(PAGE_NOW==='settings') showSettings();
+}
+function sync(){
+  clearTimeout(SYNC_T);
+  if(!AUTH) return Promise.resolve(false);
+  syncState('saving');
+  return alone('mt_sync', syncOnce).then(()=>{ syncState(''); return true; }).catch(e=>{
+    if(e instanceof Gone) leave('Please sign in again. Your data is still on this device'); else syncState('off');
+    return false;
+  });
+}
+async function syncOnce(){
+  for(let n=0; n<4; n++){
+    const uid = AUTH && AUTH.uid; if(!uid) throw new Gone();
+    const kept = parse(store.get('mt_base'), null), base = kept && kept.uid===uid ? kept.data : null;
+    const mine = here(), row = ((await account('/rest/v1/saved_data?select=data,updated_at')).d||[])[0];
+    if(!row && base){ store.del('mt_base'); leave('Your online copy was deleted, so you are signed out. Your data is still on this device'); return; }
+    const theirs = row ? movable(k=>SYNCED.includes(k) ? (row.data||{})[k] : null) : {}, all = mergeSaved(base, mine, theirs);
+    if(!row || !sameData(all, theirs)){
+      const r = row ? await account('/rest/v1/saved_data?user_id=eq.'+uid+'&updated_at=eq.'+encodeURIComponent(row.updated_at), 'PATCH', {data:all}, 'return=representation')
+        : await account('/rest/v1/saved_data', 'POST', {data:all}, 'return=representation');
+      if(r.status===409 || !(r.d||[]).length) continue;                           // another device was faster: look again
+    }
+    if(!AUTH || AUTH.uid!==uid) return;                                           // signed out meanwhile
+    const now = here(), last = mergeSaved(mine, now, all);                         // keep what you changed while this was saving
+    store.set('mt_base', JSON.stringify({uid, data:all}));
+    if(!sameData(last, now)){
+      SYNCED.forEach(k=>{ if(last[k]===now[k]) return; try{ last[k]===undefined ? localStorage.removeItem(k) : localStorage.setItem(k, last[k]); }catch(e){} });
+      reread();
+    }
+    if(!sameData(last, all)) saved(SYNCED[0]);
+    return;
+  }
+  throw new Error('busy');
+}
+async function signOut(){
+  if(!await sync() && AUTH && !confirm('Your latest changes are not saved online yet.\n\nIf you sign out now, they are lost. Sign out anyway?')) return;
+  if(!AUTH) return;
+  const t = AUTH.at; leave(); forgetHere(); drawAccount();
+  toast('You are signed out. Your data is safe in your account');
+  sb('/auth/v1/logout?scope=local', 'POST', null, t).catch(()=>{});
+}
+async function deleteAccount(){
+  if(!confirm('Delete your account and the online copy of your data?\n\nThis cannot be undone. What is saved on this device stays here.')) return;
+  try{ await account('/rest/v1/rpc/delete_my_account', 'POST', {}); }
+  catch(e){ return e instanceof Gone ? leave('Please sign in again first') : toast('That did not work. Please try again in a moment'); }
+  store.del('mt_base'); leave('Your account is deleted. Your data is still on this device');
+}
+async function startAccount(){
+  if(location.hostname===OLD_HOST) return;
+  drawAccount();
+  await comeBack();
+  if(AUTH) sync();
+  sb('/auth/v1/settings').then(r=>{ GOOGLE_ON = !!(r.ok && r.d.external && r.d.external.google); }).catch(()=>{}).then(drawAccount);
+}
+/* Other tabs, and coming back to this one. */
+addEventListener('storage', e=>{
+  if(e.key==='mt_auth'){ AUTH = parse(e.newValue, null); drawAccount(); }
+  else if(SYNCED.includes(e.key)) reread();
+});
+document.addEventListener('visibilitychange', ()=>{ if(AUTH) sync(); });
+addEventListener('online', ()=>{ if(AUTH) sync(); });
+setInterval(()=>{ if(AUTH && !document.hidden) sync(); }, 120000);
 
 layout(); drawIntel(); drawBell(); alarmsChanged(); renderTicker(); renderClock();
 showPage('feed');
 load(); loadEcoStrip(); loadEarnings();
+startAccount();
 if(MOVED_IN){ applyTheme(); toast('Your saved data is here now'); }
 setInterval(loadEarnings, 600000);
 setInterval(()=>{ if(PAGE_NOW==='portfolio') loadPortfolio(); }, 45000);
