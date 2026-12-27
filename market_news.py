@@ -14,6 +14,7 @@ scored 0-100 for likely market impact, with a plain-English reason and sources.
 Edit the FEEDS list below to add/remove sources.
 """
 
+import hashlib
 import html
 import ipaddress
 import json
@@ -362,7 +363,7 @@ def score_tone(text):
 # Strip HTML tags / scripts from fetched article pages.
 TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
-SCRIPT_RE = re.compile(r"<(script|style)[^>]*>.*?</\1>", re.IGNORECASE | re.DOTALL)
+SCRIPT_RE = re.compile(r"<(script|style)[^>]*>.*?(?:</\1>|\Z)", re.IGNORECASE | re.DOTALL)
 
 _lock = threading.Lock()
 _state = {"items": [], "updated": None, "errors": [], "quotes": [], "sentiment": {},
@@ -1115,6 +1116,8 @@ def is_safe_url(url):
 
 def extract_article_text(url):
     """Fetch an article page and return cleaned plain text (best-effort)."""
+    if urllib.parse.urlparse(url).hostname == "news.google.com":
+        return ""                               # only a redirect page, with no article in it
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT, context=SSL_CTX) as resp:
@@ -1125,7 +1128,7 @@ def extract_article_text(url):
         return ""
     page = SCRIPT_RE.sub(" ", page)
     text = WS_RE.sub(" ", html.unescape(TAG_RE.sub(" ", page))).strip()
-    return text[:6000]
+    return text[:6000] if len(text) > 300 else ""     # less is only a menu or a cookie notice
 
 
 _always_thinks = set()                # models that refuse to have thinking switched off
@@ -1190,7 +1193,12 @@ def gemini_stream(prompt, max_tokens=700, model=None):
         raise ConnectionError("the answer was cut off")
 
 
-def gemini_summarize(title, context_text):
+def gemini_summarize(title, article, blurb):
+    """Stream a summary. Without the article, the AI may only use the headline and blurb."""
+    source = (f"Article:\n{article}" if article else
+              f"Feed text: {blurb or 'none'}\n\nThe article itself is not available. Use only what the "
+              "headline and feed text say. Do not guess facts, numbers or causes. If the cause is not "
+              "given, write \"Not given in the headline.\" Do not mention missing text elsewhere.")
     prompt = (
         "You are a markets analyst. Summarize this financial news for a NASDAQ / "
         "S&P 500 trader using EXACTLY this structure and headings:\n"
@@ -1201,7 +1209,7 @@ def gemini_summarize(title, context_text):
         "behind the move.\n"
         "Why it matters: one sentence on the likely market impact.\n"
         "Be factual and concise. No preamble.\n\n"
-        f"Headline: {title}\n\nArticle:\n{context_text}"
+        f"Headline: {title}\n\n{source}"
     )
     return gemini_stream(prompt, 700)
 
@@ -2331,10 +2339,10 @@ def _summarize_article(url, title, rss_summary):
         return
 
     start = time.time()
-    context_text = (article_text(url, rss_summary) or rss_summary or title)[:6000]
+    article = article_text(url, rss_summary)
     read, first, summary = time.time(), None, ""
     try:
-        for piece in gemini_summarize(title, context_text):
+        for piece in gemini_summarize(title, article, rss_summary[:1000]):
             first = first or time.time()
             summary += piece
             yield {"text": piece}
@@ -2408,6 +2416,7 @@ class Handler(BaseHTTPRequestHandler):
                     "updated": _state["updated"],
                     "errors": _state["errors"],
                     "tags": TAG_NAMES,
+                    "page": PAGE_ID,
                     "quotes": _state["quotes"],
                     "sentiment": _state["sentiment"],
                     "daily_bias": _state["daily_bias"],
@@ -2478,7 +2487,7 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=refresh, daemon=True).start()
             self._send(200, json.dumps({"ok": True}))
         elif self.path == "/" or self.path.startswith("/index"):
-            self._send(200, PAGE, "text/html")
+            self._send(200, PAGE.replace("{{PAGE_ID}}", PAGE_ID), "text/html")
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
@@ -2494,8 +2503,14 @@ class Handler(BaseHTTPRequestHandler):
             if not url.startswith("http"):
                 self._send(400, json.dumps({"error": "invalid url"}))
                 return
-            self._send_events(summarize_article(url, str(payload.get("title") or ""),
-                                                str(payload.get("summary") or "")))
+            events = summarize_article(url, str(payload.get("title") or ""),
+                                       str(payload.get("summary") or ""))
+            if payload.get("stream"):
+                self._send_events(events)
+            else:                               # a page opened before streaming existed
+                events = list(events)
+                text = "".join(e.get("text", "") for e in events)
+                self._send(200, json.dumps({"summary": text} if "done" in events[-1] else events[-1]))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
@@ -2998,6 +3013,7 @@ PAGE = r"""<!DOCTYPE html>
   <div class="mkt phone hidden" id="clock2"></div>
   <div class="tape" id="ticker" aria-label="Market prices"></div>
   <div class="note-bar hidden" id="offline" role="status"></div>
+  <div class="note-bar hidden" id="fresh" role="status">There is a newer version of this page. <button class="btn" onclick="location.reload()">Refresh</button></div>
   <div class="work">
   <main class="main" id="content" tabindex="-1">
     <div class="pagebar"><h1 id="ptitle">News Feed</h1><span id="pdate"></span><span class="spacer"></span>
@@ -4024,6 +4040,23 @@ async function readEvents(r, on){
 /* Hold back a half-written first line, or "Bias: Bul" would show as Neutral. */
 function wholeStart(t){ t = t.trimStart(); return t.includes('\n') ? t : ''; }
 
+async function getSummary(it, body){
+  const r = await fetch('/api/summarize', {
+    method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({url: it.link, title: it.title, summary: it.summary, stream: true})
+  });
+  let text = '', end = null;
+  const show = done => { const t = done ? text : wholeStart(text);
+    if(t) body.innerHTML = '<div class="sum">' + renderSummary(t) + '</div>'; };
+  await readEvents(r, d => {
+    if(d.text){ text += d.text; show(false); } else end = d;
+    if(d.summary) text = d.summary;
+  });
+  if(!end) throw new Error('cut off');
+  if(end.error){ body.innerHTML = '<div class="errmsg">'+ esc(end.error) +'</div>'; return; }
+  show(true); if(end.cached) body.innerHTML += '<div class="cachenote">Saved summary</div>';
+}
+
 async function openSummaryFor(it){
   if(!it) return;
   const imp = it.impact || NO_IMPACT, row = (k,v)=>v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
@@ -4041,24 +4074,13 @@ async function openSummaryFor(it){
   const body = document.getElementById('aisum');   // a later story replaces this node
   body.innerHTML = '<div class="spin">Reading the article…</div>';
   showModal(true); markOpen();
-  try{
-    const r = await fetch('/api/summarize', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({url: it.link, title: it.title, summary: it.summary})
-    });
-    let text = '', end = null;
-    const show = done => { const t = done ? text : wholeStart(text);
-      if(t) body.innerHTML = '<div class="sum">' + renderSummary(t) + '</div>'; };
-    await readEvents(r, d => {
-      if(d.text){ text += d.text; show(false); } else end = d;
-      if(d.summary) text = d.summary;
-    });
-    if(end && end.error) body.innerHTML = '<div class="errmsg">'+ esc(end.error) +'</div>';
-    else if(!end) throw new Error('cut off');
-    else { show(true); if(end.cached) body.innerHTML += '<div class="cachenote">Saved summary</div>'; }
-  }catch(e){
-    body.innerHTML = '<div class="errmsg">Could not reach the summary service.</div>';
+  // A dropped connection gets one more try. The server finishes and saves the summary
+  // anyway, so this does not use a second AI call.
+  for(const wait of [1200, 0]){
+    try{ return await getSummary(it, body); }
+    catch(e){ if(wait) await new Promise(r=>setTimeout(r, wait)); if(!body.isConnected) return; }
   }
+  body.innerHTML = '<div class="errmsg">Could not get the summary. Check your connection, then open the story again.</div>';
 }
 /* A story opens beside the feed (full screen on phones); help and quotes open as a pop-up. */
 let BACK_TO = null;
@@ -4320,6 +4342,7 @@ async function load(){
     st.textContent = DATA.updated ? 'News updated '+clock24(new Date(DATA.updated)/1000) : 'Getting the news'; st.className = 'live';
     st.title = `${DATA.items.length} headlines`;
     document.getElementById('offline').classList.add('hidden');
+    document.getElementById('fresh').classList.toggle('hidden', !DATA.page || DATA.page === '{{PAGE_ID}}');
     renderTicker();
     renderMacro();
     renderGlobal();
@@ -4578,7 +4601,7 @@ setInterval(loadWatch, 45000);         // watchlist quotes + alert checks
 </script>
 </body>
 </html>"""
-
+PAGE_ID = hashlib.sha256(PAGE.encode("utf-8")).hexdigest()[:12]   # changes with every update of the page
 
 def main():
     try:
