@@ -260,11 +260,13 @@ GEMINI_SCORE_MODELS = [GEMINI_BIAS_MODEL, "gemini-2.5-flash-lite"]
 # Measured reality (2026-06): the free tier allows only ~20 generate_content
 # requests/day PER MODEL. Budget accordingly — this is not a generous quota.
 MAX_SUMMARIES_PER_DAY = int(os.environ.get("MAX_SUMMARIES_PER_DAY", "16"))
+# How long a summary waits for a slow news site: (we have a blurb from the feed, we don't).
+ARTICLE_WAIT = (2.5, 5)
 
 
-def _gemini_url(model):
+def _gemini_url(model, stream=False):
     return ("https://generativelanguage.googleapis.com/v1beta/models/"
-            + model + ":generateContent")
+            + model + (":streamGenerateContent?alt=sse" if stream else ":generateContent"))
 
 # --- Finnhub (optional, free tier) ---------------------------------------
 # Free key from https://finnhub.io/register — 60 calls/min. Without it the app
@@ -371,6 +373,7 @@ _seen_links = {}                      # link -> first-seen epoch (breaking flash
 _quote_cache = {}                     # symbol -> (fetched_at, quote)  [watchlist]
 _summaries = {}                       # url -> summary text (cache, avoids re-billing)
 _summary_day = {"date": None, "count": 0}
+_summary_locks = {}                   # url -> lock, so one story is never written twice at once
 
 
 def clean_text(s):
@@ -1125,35 +1128,66 @@ def extract_article_text(url):
     return text[:6000]
 
 
-def gemini_generate(prompt, max_tokens=700, model=None, as_json=False, no_thinking=True):
-    config = {"temperature": 0.3, "maxOutputTokens": max_tokens}
-    if no_thinking:
+_always_thinks = set()                # models that refuse to have thinking switched off
+
+
+def _gemini_open(prompt, max_tokens, model, as_json=False, stream=False):
+    """Send a prompt to Gemini and return the open response."""
+    think = model in _always_thinks
+    config = {"temperature": 0.3, "maxOutputTokens": max_tokens + (1500 if think else 0)}
+    if not think:
+        # Keeps the whole token budget for the answer (2.5-flash otherwise spends
+        # part of it on internal reasoning and truncates output).
         config["thinkingConfig"] = {"thinkingBudget": 0}
     if as_json:
         config["responseMimeType"] = "application/json"
-    body = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        # thinkingBudget 0 keeps the whole token budget for the answer (2.5-flash
-        # otherwise spends part of it on internal reasoning and truncates output).
-        "generationConfig": config,
-    }).encode("utf-8")
     req = urllib.request.Request(
-        _gemini_url(model or GEMINI_MODEL), data=body, method="POST",
+        _gemini_url(model, stream), method="POST",
+        data=json.dumps({"contents": [{"parts": [{"text": prompt}]}], "generationConfig": config}).encode("utf-8"),
         headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
     )
     try:
-        with urllib.request.urlopen(req, timeout=60 if as_json else 25, context=SSL_CTX) as resp:
-            data = json.load(resp)
+        return urllib.request.urlopen(req, timeout=60 if as_json else 25, context=SSL_CTX)
     except urllib.error.HTTPError as e:
-        # Some models refuse to have thinking switched off; ask again without that.
-        if e.code != 400 or not no_thinking:
+        if e.code != 400 or think:
             raise
-        return gemini_generate(prompt, max_tokens + 1500, model, as_json, no_thinking=False)
-    cands = data.get("candidates") or []
-    if not cands:
-        raise RuntimeError("Gemini returned no candidates")
+    # Some models refuse to have thinking switched off; ask again without that.
+    _always_thinks.add(model)
+    try:
+        return _gemini_open(prompt, max_tokens, model, as_json, stream)
+    except urllib.error.HTTPError as e:
+        if e.code == 400:                       # so thinking was not the problem
+            _always_thinks.discard(model)
+        raise
+
+
+def _gemini_text(data):
+    cands = data.get("candidates") or [{}]
     parts = cands[0].get("content", {}).get("parts", []) or []
-    return "".join(p.get("text", "") for p in parts).strip()
+    return "".join(p.get("text", "") for p in parts)
+
+
+def gemini_generate(prompt, max_tokens=700, model=None, as_json=False):
+    with _gemini_open(prompt, max_tokens, model or GEMINI_MODEL, as_json) as resp:
+        data = json.load(resp)
+    if not data.get("candidates"):
+        raise RuntimeError("Gemini returned no candidates")
+    return _gemini_text(data).strip()
+
+
+def gemini_stream(prompt, max_tokens=700, model=None):
+    """Yield the answer piece by piece, while the AI is still writing it."""
+    with _gemini_open(prompt, max_tokens, model or GEMINI_MODEL, stream=True) as resp:
+        finished = False
+        for line in resp:
+            if line.startswith(b"data:"):
+                data = json.loads(line[5:])
+                finished = finished or any(c.get("finishReason") for c in data.get("candidates") or [])
+                piece = _gemini_text(data)
+                if piece:
+                    yield piece
+    if not finished:                            # so half an answer is never saved
+        raise ConnectionError("the answer was cut off")
 
 
 def gemini_summarize(title, context_text):
@@ -1169,7 +1203,7 @@ def gemini_summarize(title, context_text):
         "Be factual and concise. No preamble.\n\n"
         f"Headline: {title}\n\nArticle:\n{context_text}"
     )
-    return gemini_generate(prompt, 700)
+    return gemini_stream(prompt, 700)
 
 
 # --------------------------------------------------------------------------
@@ -2257,25 +2291,53 @@ def insight_refresher():
         time.sleep(60)
 
 
-def summarize_article(url, title, rss_summary):
-    if not GEMINI_API_KEY:
-        return {"error": "AI summaries aren't configured yet. Add a free "
-                "GEMINI_API_KEY (from aistudio.google.com/apikey) to enable them."}
-    if not is_safe_url(url):
-        return {"error": "That article link can't be summarized."}
+def article_text(url, blurb):
+    """The article's own words, or the feed's blurb if the news site is too slow."""
+    found = []
+    job = threading.Thread(target=lambda: found.append(extract_article_text(url)), daemon=True)
+    job.start()
+    job.join(ARTICLE_WAIT[0] if len(blurb) > 80 else ARTICLE_WAIT[1])
+    return found[0] if found else ""
 
+
+def summarize_article(url, title, rss_summary):
+    """Yield {"text": piece} as the AI writes, then {"done": True}. A summary we
+    already have comes as one {"summary": ...}, and a problem as {"error": ...}."""
+    if not GEMINI_API_KEY:
+        yield {"error": "AI summaries aren't configured yet. Add a free "
+               "GEMINI_API_KEY (from aistudio.google.com/apikey) to enable them."}
+        return
     with _lock:
-        if url in _summaries:
-            return {"summary": _summaries[url], "cached": True}
+        writing = _summary_locks.setdefault(url, threading.Lock())
+    with writing:
+        yield from _summarize_article(url, title, rss_summary)
+
+
+def _summarize_article(url, title, rss_summary):
+    with _lock:
+        have = _summaries.get(url)
         today = datetime.now(timezone.utc).date().isoformat()
         if _summary_day["date"] != today:
             _summary_day.update(date=today, count=0)
-        if _summary_day["count"] >= MAX_SUMMARIES_PER_DAY:
-            return {"error": "Daily summary limit reached — try again tomorrow."}
+        full = _summary_day["count"] >= MAX_SUMMARIES_PER_DAY
+    if have:
+        yield {"summary": have, "cached": True}
+        return
+    if full:
+        yield {"error": "Daily summary limit reached — try again tomorrow."}
+        return
+    if not is_safe_url(url):
+        yield {"error": "That article link can't be summarized."}
+        return
 
-    context_text = (extract_article_text(url) or rss_summary or title)[:6000]
+    start = time.time()
+    context_text = (article_text(url, rss_summary) or rss_summary or title)[:6000]
+    read, first, summary = time.time(), None, ""
     try:
-        summary = gemini_summarize(title, context_text)
+        for piece in gemini_summarize(title, context_text):
+            first = first or time.time()
+            summary += piece
+            yield {"text": piece}
     except urllib.error.HTTPError as e:
         detail = ""
         try:
@@ -2287,20 +2349,25 @@ def summarize_article(url, title, rss_summary):
             # model, so this usually means done until the quota resets (midnight
             # Pacific). Surface Google's own wording rather than guessing.
             per_day = "limit: 20" in detail or "free_tier_requests" in detail
-            return {"error": ("Gemini free-tier quota exhausted (~20 requests/day). "
-                              "Resets at midnight US Pacific." if per_day
-                              else "Gemini rate limit hit — retry shortly."),
-                    "quota": True}
-        return {"error": f"Summary failed (HTTP {e.code}): {detail[:200]}"}
+            yield {"error": ("Gemini free-tier quota exhausted (~20 requests/day). "
+                             "Resets at midnight US Pacific." if per_day
+                             else "Gemini rate limit hit — retry shortly."),
+                   "quota": True}
+            return
+        yield {"error": f"Summary failed (HTTP {e.code}): {detail[:200]}"}
+        return
     except Exception as e:
-        return {"error": f"Summary failed: {type(e).__name__}."}
-    if not summary:
-        return {"error": "No summary was returned."}
+        yield {"error": f"Summary failed: {type(e).__name__}."}
+        return
+    if not summary.strip():
+        yield {"error": "No summary was returned."}
+        return
 
     with _lock:
-        _summaries[url] = summary
+        _summaries[url] = summary.strip()
         _summary_day["count"] += 1
-    return {"summary": summary}
+    yield {"done": True, "seconds": {"article": round(read - start, 2), "first_words": round(first - start, 2),
+                                     "all": round(time.time() - start, 2)}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2315,6 +2382,23 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _send_events(self, events):
+        """Send each event the moment it is ready. If the reader leaves, keep going
+        so the finished summary is still saved for next time."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("X-Accel-Buffering", "no")       # ask proxies not to hold it back
+        self.end_headers()
+        here = True
+        for event in events:
+            if here:
+                try:
+                    self.wfile.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    here = False
 
     def do_GET(self):
         if self.path.startswith("/api/news"):
@@ -2410,9 +2494,8 @@ class Handler(BaseHTTPRequestHandler):
             if not url.startswith("http"):
                 self._send(400, json.dumps({"error": "invalid url"}))
                 return
-            result = summarize_article(url, payload.get("title", ""),
-                                       payload.get("summary", ""))
-            self._send(200, json.dumps(result))
+            self._send_events(summarize_article(url, str(payload.get("title") or ""),
+                                                str(payload.get("summary") or "")))
         else:
             self._send(404, json.dumps({"error": "not found"}))
 
@@ -3929,6 +4012,18 @@ function markOpen(){
   document.getElementById('st-prev').disabled = at<=0; document.getElementById('st-next').disabled = at<0 || at>=RENDERED.length-1;
 }
 
+/* The summary arrives in pieces while the AI writes it. */
+async function readEvents(r, on){
+  const reader = r.body.getReader(), dec = new TextDecoder(); let buf = '';
+  for(;;){
+    const {done, value} = await reader.read(); if(done) return;
+    const parts = (buf += dec.decode(value, {stream:true})).split('\n\n'); buf = parts.pop();
+    parts.forEach(p=>on(JSON.parse(p.replace(/^data: /, ''))));
+  }
+}
+/* Hold back a half-written first line, or "Bias: Bul" would show as Neutral. */
+function wholeStart(t){ t = t.trimStart(); return t.includes('\n') ? t : ''; }
+
 async function openSummaryFor(it){
   if(!it) return;
   const imp = it.impact || NO_IMPACT, row = (k,v)=>v ? `<dt>${k}</dt><dd>${v}</dd>` : '';
@@ -3944,20 +4039,23 @@ async function openSummaryFor(it){
       ${row('Topics', esc((it.tags||[]).map(t=>(DATA.tags||{})[t]||t).join(', ')))}
       ${row('Sources', `<span class="srcs">${sourceLinks(it.sources)}</span>`)}</dl><div id="aisum"></div>`;
   const body = document.getElementById('aisum');   // a later story replaces this node
-  body.innerHTML = '<div class="spin">Writing a short AI summary…</div>';
+  body.innerHTML = '<div class="spin">Reading the article…</div>';
   showModal(true); markOpen();
   try{
     const r = await fetch('/api/summarize', {
       method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({url: it.link, title: it.title, summary: it.summary})
     });
-    const d = await r.json();
-    if(d.summary){
-      body.innerHTML = '<div class="sum">' + renderSummary(d.summary) + '</div>'
-        + (d.cached?'<div class="cachenote">Saved summary</div>':'');
-    } else {
-      body.innerHTML = '<div class="errmsg">'+ esc(d.error || 'No summary available.') +'</div>';
-    }
+    let text = '', end = null;
+    const show = done => { const t = done ? text : wholeStart(text);
+      if(t) body.innerHTML = '<div class="sum">' + renderSummary(t) + '</div>'; };
+    await readEvents(r, d => {
+      if(d.text){ text += d.text; show(false); } else end = d;
+      if(d.summary) text = d.summary;
+    });
+    if(end && end.error) body.innerHTML = '<div class="errmsg">'+ esc(end.error) +'</div>';
+    else if(!end) throw new Error('cut off');
+    else { show(true); if(end.cached) body.innerHTML += '<div class="cachenote">Saved summary</div>'; }
   }catch(e){
     body.innerHTML = '<div class="errmsg">Could not reach the summary service.</div>';
   }
