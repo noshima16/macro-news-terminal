@@ -274,6 +274,14 @@ def _gemini_url(model, stream=False):
 # just runs on the RSS feeds.
 FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
 
+# --- Saved summaries (optional, Supabase) --------------------------------
+# The free host forgets everything when it restarts, so finished summaries are
+# also kept in the Supabase table "story_summaries" (see summaries_table.sql).
+# The secret key stays on the server; never put it in the page. Without it,
+# summaries are only remembered until the next restart.
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://xbptfpdwzgganohwxrah.supabase.co").strip().rstrip("/")
+SUPABASE_SECRET_KEY = os.environ.get("SUPABASE_SECRET_KEY", "").strip()
+
 # --- Ticker tagging -------------------------------------------------------
 # Company aliases per ticker. Bare tickers are matched case-SENSITIVELY (and
 # only when >=3 chars) so "arm"/"on"/"all" don't false-positive; $TICKER always
@@ -1238,6 +1246,10 @@ def gemini_summarize(title, article, blurb):
         "US stocks, European stocks, Asian stocks, Bond yields, US dollar, Oil, Gold, Crypto, or one "
         "industry such as Banks or Airlines. These are your own judgement, so write \"may\", not \"will\". "
         "Say how this news pushes that market, not what the market already did.\n"
+        "Each market means its own price: Oil is the price of crude oil, Gold is the price of gold, "
+        "Crypto is the price of the coins. Shares of oil, mining or crypto companies are not that "
+        "price. List Oil, Gold or Crypto only when the text gives a reason for that price itself to "
+        "move. If it only says energy shares rose, write Energy stocks, not Oil.\n"
         "Overall is about the broader market, not one company. Use Little effect when no market is "
         "likely to move because of this news, which is true for most news, and then leave out Who "
         "feels it. If a market is likely to move, pick one of the other three.\n"
@@ -2346,6 +2358,41 @@ def article_text(url, blurb):
     return found[0] if found else ""
 
 
+def _summary_store(query="", row=None):
+    """One request to the saved summaries: read when row is None, else save it."""
+    headers = {"apikey": SUPABASE_SECRET_KEY, "Content-Type": "application/json",
+               "Prefer": "resolution=merge-duplicates,return=minimal"}
+    if SUPABASE_SECRET_KEY.startswith("eyJ"):       # the older kind of key needs this too
+        headers["Authorization"] = "Bearer " + SUPABASE_SECRET_KEY
+    req = urllib.request.Request(
+        f"{SUPABASE_URL}/rest/v1/story_summaries{query}", headers=headers,
+        method="GET" if row is None else "POST",
+        data=None if row is None else json.dumps(row).encode("utf-8"))
+    with urllib.request.urlopen(req, timeout=4, context=SSL_CTX) as resp:
+        return json.loads(resp.read() or b"[]")
+
+
+def saved_summary(url):
+    """The summary saved before the last restart, or "". Never raises."""
+    if not SUPABASE_SECRET_KEY:
+        return ""
+    try:
+        rows = _summary_store("?select=summary&limit=1&url=eq." + urllib.parse.quote(url, safe=""))
+        return rows[0]["summary"] if rows else ""
+    except Exception as e:
+        print("saved summary not read:", type(e).__name__, getattr(e, "code", ""))
+        return ""
+
+
+def keep_summary(url, summary):
+    if not SUPABASE_SECRET_KEY:
+        return
+    try:
+        _summary_store("?on_conflict=url", {"url": url, "summary": summary})
+    except Exception as e:
+        print("summary not saved:", type(e).__name__, getattr(e, "code", ""))
+
+
 def summarize_article(url, title, rss_summary):
     """Yield {"text": piece} as the AI writes, then {"done": True}. A summary we
     already have comes as one {"summary": ...}, and a problem as {"error": ...}."""
@@ -2362,6 +2409,11 @@ def summarize_article(url, title, rss_summary):
 def _summarize_article(url, title, rss_summary):
     with _lock:
         have = _summaries.get(url)
+    if not have:
+        have = saved_summary(url)
+    with _lock:
+        if have:
+            _summaries[url] = have
         today = datetime.now(timezone.utc).date().isoformat()
         if _summary_day["date"] != today:
             _summary_day.update(date=today, count=0)
@@ -2412,6 +2464,7 @@ def _summarize_article(url, title, rss_summary):
     with _lock:
         _summaries[url] = summary.strip()
         _summary_day["count"] += 1
+    threading.Thread(target=keep_summary, args=(url, summary.strip()), daemon=True).start()
     yield {"done": True, "article_chars": len(article), "seconds": {"article": round(read - start, 2), "first_words": round(first - start, 2),
                                      "all": round(time.time() - start, 2)}}
 
@@ -3219,7 +3272,15 @@ function biasClass(v){ const s=(v||'').toLowerCase();
   return s.includes('bull')?'bull':s.includes('bear')?'bear':'neut'; }
 
 
+/* "Oil up, because energy stocks gained" is about companies, not the oil price: leave that row out. */
+const RAW_MARKET = /^\W*(crude oil|oil|gold|crypto|bitcoin)\s*\|/i,
+  COMPANY_WHY = /\b(energy|oil|gas|drill\w*|min(?:ing|er)|gold|crypto|bitcoin)\s+(stocks|shares|companies|producers|firms)\b/i,
+  PRICE_WHY = /\b(prices?|crude|barrels?|suppl\w+|demand|output|exports?|bullion|haven)\b/i;
+function wrongMarket(l){ const why = l.split('|')[2] || '';
+  return RAW_MARKET.test(l) && COMPANY_WHY.test(why) && !PRICE_WHY.test(why); }
+
 function renderSummary(text){
+  text = text.split('\n').filter(l=>!wrongMarket(l)).join('\n');
   if(/^\W*overall:\W*little/i.test(text)) text = text.replace(/\n\W*who feels it:[^]*$/i, '');   // or it would contradict itself
   return text.replace(/\n\W*who feels it:\W*$/i, '').split('\n').map(s=>s.trim()).filter(Boolean).map(l=>{
     l = l.replace(/\*\*/g,'').replace(/^summary:\s*/i,''); if(!l) return '';

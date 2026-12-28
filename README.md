@@ -122,6 +122,8 @@ Optional environment variables:
   AI digests and article summaries
 - `FINNHUB_API_KEY` — free key from <https://finnhub.io/register>. Adds news per company
   and a backup source for the Earnings page
+- `SUPABASE_SECRET_KEY` — keeps article summaries after a restart. Run `summaries_table.sql`
+  in Supabase first. This key can read everything in the project, so set it only on the server
 - `CACHE_FILE` — where scores and digests are saved (default `.terminal_cache.json`)
 
 ## Deploy (free)
