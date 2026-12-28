@@ -256,7 +256,7 @@ GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 # SEPARATE free-tier quota bucket, so the bias job can't starve summaries.
 GEMINI_BIAS_MODEL = os.environ.get("GEMINI_BIAS_MODEL", "gemini-flash-lite-latest")
 # Scoring tries these in order: each model has its own free daily quota.
-GEMINI_SCORE_MODELS = [GEMINI_BIAS_MODEL, "gemini-2.5-flash-lite"]
+GEMINI_SCORE_MODELS = [GEMINI_BIAS_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
 
 # Measured reality (2026-06): the free tier allows only ~20 generate_content
 # requests/day PER MODEL. Budget accordingly — this is not a generous quota.
@@ -276,7 +276,8 @@ FINNHUB_API_KEY = os.environ.get("FINNHUB_API_KEY", "").strip()
 
 # --- Saved summaries (optional, Supabase) --------------------------------
 # The free host forgets everything when it restarts, so finished summaries are
-# also kept in the Supabase table "story_summaries" (see summaries_table.sql).
+# also kept in the Supabase table "story_summaries", and AI scores, digests and
+# today's AI budget in "app_state" (see summaries_table.sql).
 # The secret key stays on the server; never put it in the page. Without it,
 # summaries are only remembered until the next restart.
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://xbptfpdwzgganohwxrah.supabase.co").strip().rstrip("/")
@@ -512,6 +513,10 @@ def _finnhub_items(rows, category="Markets", source="Finnhub"):
     return out
 
 
+FINNHUB_FAILS_SHOWN = 3         # one missed try, common right after a start, is not worth a warning
+_finnhub = {"items": [], "fails": 0}
+
+
 def fetch_finnhub_news():
     """General market news from Finnhub's free tier (skipped without a key)."""
     if not FINNHUB_API_KEY:
@@ -562,9 +567,14 @@ def refresh():
 
     if FINNHUB_API_KEY:
         try:
-            all_items.extend(fetch_finnhub_news())
+            _finnhub.update(items=fetch_finnhub_news(), fails=0)
         except Exception as e:
-            errors.append(f"Finnhub: {type(e).__name__}")
+            _finnhub["fails"] += 1              # keep its last stories meanwhile
+            problem = f"Finnhub: {type(e).__name__} {getattr(e, 'code', '')}".strip()
+            print(problem)
+            if _finnhub["fails"] >= FINNHUB_FAILS_SHOWN:
+                errors.append(problem)
+        all_items.extend(dict(it) for it in _finnhub["items"])
 
     # Dedupe by normalized title (keep newest). The dropped copies are remembered
     # in "dups" so the story can still list every publisher that ran it.
@@ -1344,6 +1354,7 @@ SCORE_BATCH = 30
 SCORE_GAP_ACTIVE = 75 * 60      # between AI scoring calls while the US market is active
 SCORE_GAP_QUIET = 4 * 3600      # overnight / weekends
 AI_BACKOFF_SECONDS = 2 * 3600   # after an AI failure (usually the daily quota)
+SCORE_RETRY_SECONDS = 10 * 60   # after a scoring failure that is not the quota
 
 # Digest editions, in US Eastern time: one before the open, one after the close.
 DIGEST_AM = (7, 30)
@@ -1380,25 +1391,58 @@ def et_now():
     return utc - timedelta(hours=4 if start <= utc < end else 5)
 
 
+_store_read = False             # True once we have seen what Supabase holds
+
+
+def _use_saved(saved):
+    """Add saved AI work to what we have. Anything newer that we already made wins."""
+    with _lock:
+        for link, score in (saved.get("scores") or {}).items():
+            _ai_scores.setdefault(link, score)
+        for key, d in (saved.get("digests") or {}).items():
+            if "headline" in d:                         # skip ones from older versions
+                _digests.setdefault(key, d)
+        if (saved.get("bias") or {}).get("at", 0) > _state["daily_bias"].get("at", 0):
+            _state["daily_bias"] = saved["bias"]
+        if not _outlook:
+            _outlook.update(saved.get("outlook") or {})
+        usage = saved.get("usage") or {}
+        if usage.get("day", "") > _ai_usage["day"]:
+            _ai_usage.update(usage)
+        elif usage.get("day") == _ai_usage["day"]:
+            _ai_usage.update({k: max(_ai_usage[k], usage.get(k, 0)) for k in ("score", "digest", "outlook")})
+        for kind, at in (saved.get("next") or {}).items():
+            _ai_next[kind] = max(_ai_next.get(kind, 0), at)
+
+
+def _load_store():
+    """Read the AI work saved in Supabase. False if it could not be read."""
+    global _store_read
+    try:
+        rows = _supabase("app_state?select=value&key=eq.ai", timeout=10)
+        if rows:
+            _use_saved(rows[0]["value"])
+        _store_read = True
+    except Exception as e:
+        print("saved AI work not read:", type(e).__name__, getattr(e, "code", ""))
+    return _store_read
+
+
 def load_cache():
     try:
         with open(CACHE_FILE, encoding="utf-8") as f:
-            saved = json.load(f)
-        with _lock:
-            _ai_scores.update(saved.get("scores") or {})
-            _digests.update({k: d for k, d in (saved.get("digests") or {}).items()
-                             if "headline" in d})       # skip ones from older versions
-            _state["daily_bias"] = saved.get("bias") or {}
-            _outlook.update(saved.get("outlook") or {})
-            _ai_usage.update(saved.get("usage") or {})
-            _ai_next.update(saved.get("next") or {})
+            _use_saved(json.load(f))
     except FileNotFoundError:
         pass
     except Exception as e:
         print("cache ignored:", e)
+    if SUPABASE_SECRET_KEY:
+        _load_store()
 
 
 def save_cache():
+    # Never write over saved work that we have not been able to read yet.
+    keep = bool(SUPABASE_SECRET_KEY) and (_store_read or _load_store())
     with _lock:
         blob = json.dumps({"scores": _ai_scores, "bias": _state["daily_bias"], "digests": _digests,
                            "outlook": _outlook, "usage": _ai_usage, "next": _ai_next})
@@ -1409,6 +1453,11 @@ def save_cache():
             os.replace(CACHE_FILE + ".tmp", CACHE_FILE)
         except OSError as e:
             print("cache not saved:", e)
+        if keep:
+            try:
+                _supabase("app_state?on_conflict=key", {"key": "ai", "value": json.loads(blob)}, timeout=10)
+            except Exception as e:
+                print("AI work not saved:", type(e).__name__, getattr(e, "code", ""))
 
 
 def take_ai_call(kind, limit):
@@ -1645,8 +1694,8 @@ def ai_score_stories():
                 reply = gemini_json(prompt, 5000, model)
                 break
             except Exception as e:
-                problem = ai_error(e)
-                print(f"impact scoring error ({model}): {problem}")
+                problem = "; ".join(filter(None, [problem, f"{model}: {ai_error(e)}"]))
+                print("impact scoring error:", problem)
                 if n == len(GEMINI_SCORE_MODELS) - 1:
                     raise
         problem = ""
@@ -1666,7 +1715,7 @@ def ai_score_stories():
                     "dir": r.get("dir") if r.get("dir") in ("up", "down", "mixed") else "mixed"}
     except Exception as e:
         problem = problem or ai_error(e)
-        gap = AI_BACKOFF_SECONDS
+        gap = AI_BACKOFF_SECONDS if "HTTP 429" in problem else SCORE_RETRY_SECONDS
     with _lock:
         _ai_errors["score"] = problem
         if bias:
@@ -2358,17 +2407,17 @@ def article_text(url, blurb):
     return found[0] if found else ""
 
 
-def _summary_store(query="", row=None):
-    """One request to the saved summaries: read when row is None, else save it."""
+def _supabase(path, row=None, timeout=4):
+    """One request to our Supabase tables: read when row is None, else save it."""
     headers = {"apikey": SUPABASE_SECRET_KEY, "Content-Type": "application/json",
                "Prefer": "resolution=merge-duplicates,return=minimal"}
     if SUPABASE_SECRET_KEY.startswith("eyJ"):       # the older kind of key needs this too
         headers["Authorization"] = "Bearer " + SUPABASE_SECRET_KEY
     req = urllib.request.Request(
-        f"{SUPABASE_URL}/rest/v1/story_summaries{query}", headers=headers,
+        f"{SUPABASE_URL}/rest/v1/{path}", headers=headers,
         method="GET" if row is None else "POST",
         data=None if row is None else json.dumps(row).encode("utf-8"))
-    with urllib.request.urlopen(req, timeout=4, context=SSL_CTX) as resp:
+    with urllib.request.urlopen(req, timeout=timeout, context=SSL_CTX) as resp:
         return json.loads(resp.read() or b"[]")
 
 
@@ -2377,7 +2426,7 @@ def saved_summary(url):
     if not SUPABASE_SECRET_KEY:
         return ""
     try:
-        rows = _summary_store("?select=summary&limit=1&url=eq." + urllib.parse.quote(url, safe=""))
+        rows = _supabase("story_summaries?select=summary&limit=1&url=eq." + urllib.parse.quote(url, safe=""))
         return rows[0]["summary"] if rows else ""
     except Exception as e:
         print("saved summary not read:", type(e).__name__, getattr(e, "code", ""))
@@ -2388,7 +2437,7 @@ def keep_summary(url, summary):
     if not SUPABASE_SECRET_KEY:
         return
     try:
-        _summary_store("?on_conflict=url", {"url": url, "summary": summary})
+        _supabase("story_summaries?on_conflict=url", {"url": url, "summary": summary})
     except Exception as e:
         print("summary not saved:", type(e).__name__, getattr(e, "code", ""))
 
@@ -4981,7 +5030,7 @@ PAGE_ID = hashlib.sha256(PAGE.encode("utf-8")).hexdigest()[:12]   # changes with
 
 def main():
     try:
-        sys.stdout.reconfigure(encoding="utf-8")  # avoid cp1252 console crashes
+        sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)  # no cp1252 crashes; logs show at once
     except Exception:
         pass
     load_cache()

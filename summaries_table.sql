@@ -8,3 +8,12 @@ create table if not exists public.story_summaries (
 alter table public.story_summaries enable row level security;
 revoke all on public.story_summaries from anon, authenticated;
 grant select, insert, update on public.story_summaries to service_role;
+
+-- AI scores, digests and today's AI budget, as one row.
+create table if not exists public.app_state (
+  key   text primary key,
+  value jsonb not null
+);
+alter table public.app_state enable row level security;
+revoke all on public.app_state from anon, authenticated;
+grant select, insert, update on public.app_state to service_role;
