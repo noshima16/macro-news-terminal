@@ -32,6 +32,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 
@@ -62,7 +63,7 @@ FEEDS = [
     # --- Macro / Economy ---
     ("CNBC Economy",      "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id=20910258", "Macro"),
     ("MarketWatch Pulse", "https://feeds.content.dowjones.io/public/rss/mw_marketpulse",                          "Macro"),
-    ("Investing Economy", "https://www.investing.com/rss/news_25.rss",                                            "Macro"),
+    ("Investing Economy", "https://www.investing.com/rss/news_14.rss",                                            "Macro"),
     ("Yahoo Finance",     "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%5EGSPC,%5EIXIC&region=US&lang=en-US", "Macro"),
 
     # --- Federal Reserve / Central Banks ---
@@ -86,21 +87,50 @@ FEEDS = [
     ("Investing Stocks",  "https://www.investing.com/rss/news_25.rss",                                            "Finance"),
 ]
 
-# Commodity news, which the feeds above hardly cover: Google News searches limited to
-# big publishers.  Each: (topic, search words, words the headline itself must have)
-TOPIC_FEEDS = [
-    ("gas",    '("natural gas" OR natgas OR "Henry Hub") (futures OR prices OR storage)',
-               r"\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgas (?:prices|futures|storage)\b"),
-    ("metals", "(gold OR silver OR copper) (prices OR futures)",
-               r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\balumin(?:i)?um\b|\bplatinum\b|\bpalladium\b"),
-    ("crops",  "(wheat OR corn OR soybeans OR coffee OR cocoa) (prices OR futures)",
-               r"\bwheat\b|\bcorn\b|\bsoybeans?\b|\bcoffee\b|\bcocoa\b|\bgrains?\b"),
+# More feeds, for everything else that can move markets.  Only stories that match a topic
+# in TAG_RULES (or a known company) are kept.  Each: (display source name, url)
+_BB, _DJ = "https://feeds.bloomberg.com/", "https://feeds.content.dowjones.io/public/rss/"
+_CNBC = "https://search.cnbc.com/rs/search/combinedcms/view.xml?partnerId=wrss01&id="
+WIDE_FEEDS = [
+    ("Bloomberg Markets", _BB + "markets/news.rss"), ("Bloomberg Economics", _BB + "economics/news.rss"),
+    ("Bloomberg Politics", _BB + "politics/news.rss"), ("Bloomberg Technology", _BB + "technology/news.rss"),
+    ("Bloomberg Industries", _BB + "industries/news.rss"), ("Bloomberg Crypto", _BB + "crypto/news.rss"),
+    ("WSJ Markets", _DJ + "RSSMarketsMain"), ("WSJ Business", _DJ + "WSJcomUSBusiness"),
+    ("WSJ World", _DJ + "RSSWorldNews"), ("MarketWatch Bulletins", _DJ + "mw_bulletins"),
+    ("FT Markets", "https://www.ft.com/markets?format=rss"), ("FT Companies", "https://www.ft.com/companies?format=rss"),
+    ("FT World", "https://www.ft.com/world?format=rss"), ("BBC World", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("CNBC Politics", _CNBC + "10000113"), ("CNBC Health", _CNBC + "10000108"),
+    ("CNBC Real Estate", _CNBC + "10000115"), ("CNBC Business", _CNBC + "10001147"),
+    ("CNBC Asia", _CNBC + "19832390"), ("CNBC Europe", _CNBC + "19794221"),
+    ("Investing Forex", "https://www.investing.com/rss/news_1.rss"),
+    ("Investing Commodities", "https://www.investing.com/rss/news_11.rss"),
+    ("Investing Indicators", "https://www.investing.com/rss/news_95.rss"),
+    ("Investing Crypto", "https://www.investing.com/rss/news_301.rss"),
+    ("OilPrice", "https://oilprice.com/rss/main"), ("gCaptain", "https://gcaptain.com/feed/"),
+    ("ForexLive", "https://www.forexlive.com/feed/news"), ("ECB", "https://www.ecb.europa.eu/rss/press.html"),
+    ("SeekingAlpha", "https://seekingalpha.com/market_currents.xml"),
 ]
-# Price pages that Google lists as if they were news, like "NGU27 | Natural Gas Sep 2027 Overview".
-QUOTE_PAGE_RE = re.compile(r"\s\|\s|\bhistorical prices\b|\bstock price\b", re.IGNORECASE)
-TOPIC_SITES = ("reuters.com", "bloomberg.com", "wsj.com", "cnbc.com", "marketwatch.com")
-TOPIC_REFRESH_SECONDS = 600     # slower than the feeds, so Google has no reason to block us
-TOPIC_KEEP_SECONDS = 48 * 3600  # how long stories stay if Google stops answering
+WIDE_REFRESH_SECONDS = 300
+
+# Google News searches of big publishers, for topics the feeds cover thinly.  Google refuses
+# sites that ask too much, so keep this list short: (topic, search words)
+TOPIC_SEARCHES = [
+    ("oil",     '("oil prices" OR crude OR Brent OR WTI OR OPEC OR gasoline OR diesel)'),
+    ("gas",     '("natural gas" OR natgas OR "Henry Hub") (futures OR prices OR storage)'),
+    ("power",   '(electricity OR "power grid" OR "power prices" OR coal OR uranium) (prices OR demand OR supply OR outage)'),
+    ("metals",  "(gold OR silver OR copper) (prices OR futures)"),
+    ("crops",   "(wheat OR corn OR soybeans OR coffee OR cocoa) (prices OR futures)"),
+    ("economy", '(GDP OR inflation OR PMI OR "central bank" OR ECB OR "Bank of Japan" OR yen OR "home sales" OR "mortgage rates")'),
+    ("companies", '(merger OR takeover OR IPO OR earnings OR "profit warning" OR layoffs OR recall) (shares OR deal)'),
+    ("health",  '(FDA OR drugmaker OR vaccine OR outbreak OR hurricane OR earthquake)'),
+]
+TOPIC_SITES = ("reuters.com", "bloomberg.com", "wsj.com", "cnbc.com", "marketwatch.com", "ft.com")
+TOPIC_REFRESH_SECONDS = 1800    # each search, one per refresh: about 16 requests an hour
+TOPIC_MAX = 30                  # newest stories kept per search
+EXTRA_KEEP_SECONDS = 48 * 3600  # older stories from both lists are dropped
+# Price pages and opinion pieces that are listed as if they were news, like
+# "NGU27 | Natural Gas Sep 2027 Overview".
+NOT_NEWS_RE = re.compile(r"\s\|\s|\bhistorical prices\b|\bstock price\b|\bmoneyist\b|\bprice forecast\b", re.IGNORECASE)
 
 # Terms that flag an item as especially relevant to NASDAQ / S&P 500 macro.
 HOT_TERMS = [
@@ -358,7 +388,17 @@ def _mentions(symbol, text):
                           text, re.IGNORECASE))
 
 
+# The same few hundred headlines come back every minute, so the pattern results are
+# remembered; the free server is slow.
+remember = lru_cache(maxsize=4000)
+
+
 def tag_tickers(text):
+    return list(_find_tickers(text))
+
+
+@remember
+def _find_tickers(text):
     found = []
     for tk, (name_rx, sym_rx) in TICKER_PATS.items():
         if sym_rx.search(text) or (name_rx and name_rx.search(text)):
@@ -380,6 +420,7 @@ BEAR_RE = re.compile(r"\b(?:miss|misses|missed|fall[sd]?|slump[sd]?|plunge[sd]?|
                      r"|slowdown|cuts?)\b", re.IGNORECASE)
 
 
+@remember
 def score_tone(text):
     b, s = len(BULL_RE.findall(text)), len(BEAR_RE.findall(text))
     return "bull" if b > s else "bear" if s > b else "neutral"
@@ -503,44 +544,83 @@ def fetch_feed(name, url, category, limit=MAX_ITEMS_PER_FEED):
 
 
 FAILS_SHOWN = 3                 # one missed try, common right after a start, is not worth a warning
-_topics = {"items": {}, "fails": 0, "next": 0.0}
+_wide = {}                      # feed name -> {"items", "fails", "next"}
+_topics = {"items": {}, "due": {}, "fails": 0, "next": 0.0}
+PUBLISHER_NAMES = {"Bloomberg.com": "Bloomberg", "Financial Times": "FT", "The Wall Street Journal": "WSJ"}
 
 
-def fetch_topic(topic, query, title_rx):
-    """Recent stories on one topic from Google News, credited to their real publisher."""
+@remember
+def moves_markets(title):
+    """Is this headline about something that can move markets?"""
+    if NOT_NEWS_RE.search(title):
+        return False
+    tags = {code for code, rx in TAG_RULES if rx.search(title)}
+    if tags and tags <= {"GEO", "POL"}:         # politics counts only if it touches markets
+        return any(rx.search(title) for _, rx, _ in IMPACT_RULES)
+    return bool(tags or tag_tickers(title))
+
+
+def calmer(it):
+    """These lists are long, so only big moves in them may set off an alert."""
+    return {**it, "hot": it["hot"] and bool(SHOCK_RE.search(it["title"]))}
+
+
+def wide_news(errors):
+    """Stories from WIDE_FEEDS. A feed that does not answer keeps its last stories."""
+    due = [(n, u) for n, u in WIDE_FEEDS if time.time() >= _wide.get(n, {}).get("next", 0)]
+    if due:
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            jobs = [(n, ex.submit(fetch_feed, n, u, "Markets")) for n, u in due]
+        for name, job in jobs:
+            feed = _wide.setdefault(name, {"items": [], "fails": 0, "next": 0})
+            try:
+                feed["items"] = [calmer(it) for it in job.result() if moves_markets(it["title"])]
+                feed["fails"] = 0
+            except Exception as e:
+                feed["fails"] += 1
+                print(f"{name}: {type(e).__name__} {getattr(e, 'code', '')}".strip())
+            feed["next"] = time.time() + min(3600, WIDE_REFRESH_SECONDS * 2 ** feed["fails"])
+    errors.extend(f"{n}: not answering" for n, f in _wide.items() if f["fails"] >= FAILS_SHOWN)
+    return [it for f in _wide.values() for it in f["items"]]
+
+
+def search_topic(query):
+    """The newest market stories for one Google News search, credited to their real publisher."""
     sites = " OR ".join("site:" + s for s in TOPIC_SITES)
     url = ("https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
            + urllib.parse.quote(f"{query} ({sites}) when:1d"))
     out = []
     for it in fetch_feed("Google News", url, "Markets", limit=100):
         title, _, source = it["title"].rpartition(" - ")        # "Headline - Publisher"
-        if not re.search(title_rx, title, re.IGNORECASE) or QUOTE_PAGE_RE.search(title):
-            continue
-        # The blurb only repeats the headline, so leave it out.
-        out.append({**it, "title": title, "source": source.replace(".com", ""), "summary": "",
-                    "tickers": tag_tickers(title), "tone": score_tone(title),
-                    "hot": bool(HOT_RE.search(title)), "market": True})
-    return out
+        if moves_markets(title) and not is_advice_column(title):
+            # The blurb only repeats the headline, so leave it out.
+            out.append(calmer({**it, "title": title, "source": PUBLISHER_NAMES.get(source, source), "summary": "",
+                               "tickers": tag_tickers(title), "tone": score_tone(title),
+                               "hot": bool(HOT_RE.search(title)), "market": True}))
+    return sorted(out, key=lambda it: -it["ts"])[:TOPIC_MAX]
 
 
-def topic_news():
-    """Stories for TOPIC_FEEDS. Asks Google only now and then, and less often after a
+def topic_news(errors):
+    """Stories for TOPIC_SEARCHES. Asks Google one search at a time, and less often after a
     refusal; until it answers again, the last stories stay."""
-    if time.time() >= _topics["next"]:
-        wait = TOPIC_REFRESH_SECONDS
+    now = time.time()
+    if now >= _topics["next"]:
+        due = [t for t in TOPIC_SEARCHES if now >= _topics["due"].get(t[0], 0)]
+        due.sort(key=lambda t: _topics["due"].get(t[0], 0))
         try:
-            for topic, query, title_rx in TOPIC_FEEDS:
-                _topics["items"][topic] = fetch_topic(topic, query, title_rx)
-            _topics["fails"] = 0
+            for topic, query in due[:1]:
+                _topics["items"][topic] = search_topic(query)
+                _topics["due"][topic] = time.time() + TOPIC_REFRESH_SECONDS
+                _topics["fails"] = 0
         except Exception as e:
             _topics["fails"] += 1
             asked = e.headers.get("Retry-After") if isinstance(e, urllib.error.HTTPError) else None
-            wait = max(int(asked) if asked and asked.isdigit() else 0,
-                       min(7200, wait * 2 ** (_topics["fails"] - 1)))
+            _topics["next"] = time.time() + max(int(asked) if asked and asked.isdigit() else 0,
+                                                min(7200, 600 * 2 ** (_topics["fails"] - 1)))
             print(f"Google News: {type(e).__name__} {getattr(e, 'code', '')}".strip())
-        _topics["next"] = time.time() + wait
-    oldest = time.time() - TOPIC_KEEP_SECONDS
-    return [dict(it) for items in _topics["items"].values() for it in items if it["ts"] > oldest]
+    if _topics["fails"] >= FAILS_SHOWN:
+        errors.append("Google News: not answering")
+    return [it for items in _topics["items"].values() for it in items]
 
 
 def _finnhub_items(rows, category="Markets", source="Finnhub"):
@@ -636,11 +716,11 @@ def refresh():
                 errors.append(problem)
         all_items.extend(dict(it) for it in _finnhub["items"])
 
-    # Another feed's copy of a story links to the article itself, so it wins.
-    known = {title_key(it["title"]) for it in all_items}
-    all_items.extend(it for it in topic_news() if title_key(it["title"]) not in known)
-    if _topics["fails"] >= FAILS_SHOWN:
-        errors.append("Google News: not answering")
+    # A feed's copy of a story links to the article itself, so it wins from Google's.
+    oldest = time.time() - EXTRA_KEEP_SECONDS
+    for extra in (wide_news(errors), topic_news(errors)):
+        known = {title_key(it["title"]) for it in all_items}
+        all_items.extend(dict(it) for it in extra if it["ts"] > oldest and title_key(it["title"]) not in known)
 
     # Dedupe by normalized title (keep newest). The dropped copies are remembered
     # in "dups" so the story can still list every publisher that ran it.
@@ -1408,15 +1488,19 @@ IMPACT_RULES = [
      "Trade limits can raise costs and hurt company profits."),
     (32, r"\brecession\b|\bgdp\b",
      "This is about whether the whole economy is growing or shrinking."),
-    (30, r"\bmissiles?\b|\bairstrikes?\b|\binvasion\b|\bceasefire\b|\bopec\b|\bstrait of hormuz\b",
+    (30, r"\bmissiles?\b|\bairstrikes?\b|\binvasion\b|\bceasefire\b|\bopec\b|\bhormuz\b"
+         r"|\b(?:strikes?|attacks?) on\b|\bblockade\b|\bmilitary (?:action|strikes?)\b",
      "Conflict or oil supply news can quickly change oil prices and mood."),
+    (28, r"(?<!palm )(?<!olive )\boil\b|\bcrude\b|\bbrent\b|\bwti\b|\bgasoline\b|\bdiesel\b",
+     "Oil prices feed into inflation, fuel costs and energy stocks."),
     (30, r"\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b",
      "Natural gas news can move gas prices and energy stocks."),
     (28, r"\bdefault\b|\bbank (?:failure|run|collapse)\b|\bbailout\b|\bgovernment shutdown\b|\bdebt ceiling\b",
      "Money-system trouble can spread to the whole market."),
-    (24, r"\bfed(?:eral reserve)?\b|\bfomc\b|\bpowell\b|\becb\b|\bbank of japan\b",
+    (24, r"\bfed(?:eral reserve)?\b|\bfomc\b|\bpowell\b|\becb\b|\bcentral banks?\b"
+         r"|\bbank of (?:japan|england|canada)\b|\bpboc\b|\bboj\b|\bboe\b",
      "Central banks set interest rates, so investors watch every word."),
-    (22, r"\byields?\b|\btreasur(?:y|ies)\b",
+    (22, r"\byields?\b|\btreasur(?:y|ies)\b|\bcredit rating\b|\bjunk bonds?\b|\bprivate credit\b",
      "When bond yields move, stock prices often move too."),
     (22, r"\bearnings\b|\bguidance\b|\bquarterly results\b|\bprofit warning\b",
      "Company results show if profits are growing."),
@@ -1424,6 +1508,34 @@ IMPACT_RULES = [
      "This is about the main US stock indexes."),
     (16, r"\bsemiconductors?\b|\bchip(?:s|makers?)?\b|\bbig tech\b|\bmagnificent (?:7|seven)\b|\bAI\b",
      "Big tech and chip stocks carry a lot of weight in the Nasdaq."),
+    (20, r"\bmergers?\b|\bacqui(?:re[sd]?|sitions?)\b|\btakeovers?\b|\bbuyouts?\b|\bipos?\b",
+     "Big deals move the companies involved, and sometimes their rivals."),
+    (20, r"\blayoffs?\b|\bjob cuts\b|\bbankruptcy\b|\brecalls?\b",
+     "Trouble at a company can hurt its stock and its suppliers."),
+    (20, r"\bpmi\b|\bmanufacturing\b|\bfactory (?:output|orders|activity)\b|\bretail sales\b",
+     "Shows how busy factories and shops are."),
+    (20, r"\bcyber ?attacks?\b|\bhack(?:s|ed|ers?)?\b|\bdata breach\b|\boutages?\b|\bblackouts?\b",
+     "A break-in or breakdown can stop a business and shake trust."),
+    (20, r"\bhurricanes?\b|\bearthquakes?\b|\bwildfires?\b|\bpandemic\b|\boutbreaks?\b|\bdrought\b",
+     "Disasters can stop factories, crops and transport."),
+    (18, r"(?<!-)\bdollar\b(?! (?:general|tree)|-)|\byen\b|\beuro\b|\byuan\b|\bsterling\b|\bcurrency\b|\bcurrencies\b",
+     "Currency moves change prices and what companies earn abroad."),
+    (18, r"\bred sea\b|\bsuez\b|\bshipping\b|\btankers?\b|\bfreight\b|\bsupply chains?\b|\bairspace\b",
+     "Transport trouble can raise prices and delay goods."),
+    (18, r"\bhome (?:sales|prices)\b|\bhousing\b|\bmortgage rates?\b|\bcommercial real estate\b",
+     "Housing is a big part of the economy and moves with interest rates."),
+    (16, r"\bantitrust\b|\bregulators?\b|\bsupreme court\b|\bprobes?\b",
+     "Government action can change what a company may do or earn."),
+    (16, r"\bbitcoin\b|\bcrypto\w*\b|\bethereum\b|\bstablecoins?\b",
+     "Crypto often moves with the market's appetite for risk."),
+    (16, r"\bfda\b|\bdrugmakers?\b|\bvaccines?\b",
+     "Approvals and trial results can move drug company stocks a lot."),
+    (14, r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\bplatinum\b|\bpalladium\b|\balumin(?:i)?um\b",
+     "Metals prices show how worried or how busy the world economy is."),
+    (14, r"\bwheat\b|\bcorn\b|\bsoybeans?\b|\bcoffee\b|\bcocoa\b|\bgrains?\b",
+     "Crop prices feed into what food costs."),
+    (14, r"\belectricity\b|\bpower (?:grid|prices|demand)\b|\bcoal\b|\buranium\b",
+     "Power costs and supply matter for factories and data centers."),
 ]
 IMPACT_RULES = [(p, re.compile(rx, re.IGNORECASE), why) for p, rx, why in IMPACT_RULES]
 # Big-move words make a story more urgent; opinion/listicle wording less so.
@@ -1438,24 +1550,30 @@ FLUFF_RE = re.compile(r"\bstocks? to (?:buy|watch|own)\b|\bshould you\b|\bbetter
 # Topic tags: (code on the feed, plain name, words that trigger it).
 TAG_RULES = [
     ("FED", "Fed (US central bank)", r"\bfed(?:eral reserve)?\b|\bfomc\b|\bpowell\b"),
-    ("CBX", "Other central banks", r"\becb\b|\bcentral banks?\b|\bbank of (?:england|japan|canada|korea|israel)\b|\bboe\b|\bboj\b"),
-    ("MAC", "Economy", r"\binflation\b|\bcpi\b|\bpce\b|\bppi\b|\bgdp\b|\brecession\b|\bpayrolls?\b|\bnonfarm\b|\bjobs\b"
+    ("CBX", "Other central banks", r"\becb\b|\bpboc\b|\bcentral bankers?\b|\bcentral banks?\b|\bbank of (?:england|japan|canada|korea|israel)\b|\bboe\b|\bboj\b"),
+    ("MAC", "Economy", r"\binflation\b|\bpmi\b|\bmanufacturing\b|\bfactory (?:output|orders|activity)\b|\bcpi\b|\bpce\b|\bppi\b|\bgdp\b|\brecession\b|\bpayrolls?\b|\bnonfarm\b|\bjobs\b"
                        r"|\bunemployment\b|\bjobless\b|\bconsumer (?:spending|confidence|sentiment)\b|\bretail sales\b"
                        r"|\beconom(?:y|ic|ists?)\b|\binterest rates?\b|\brate (?:cut|hike|decision)s?\b"),
     ("TRF", "Trade and tariffs", r"\btariffs?\b|\btrade (?:war|deal|talks|truce|pact|optimism)\b|\bexport (?:ban|controls?|curbs?)\b|\bsanctions?\b"),
-    ("WAR", "War", r"\bwar\b(?! chest)|\bmissiles?\b|\bairstrikes?\b|\bceasefire\b|\binvasion\b|\bmilitary\b|\bwarships?\b|\btroops\b|\bdrones?\b"),
-    ("GEO", "World politics", r"\bukraine\b|\bkyiv\b|\brussian?\b|\biran(?:ian)?\b|\bisraeli?\b|\bchin(?:a|ese)\b|\bbeijing\b|\btaiwan\b"
+    ("WAR", "War", r"\bwar\b(?! chest)|\b(?:strikes?|attacks?) on\b|\bblockade\b|\bnaval\b|\bmissiles?\b|\bairstrikes?\b|\bceasefire\b|\binvasion\b|\bmilitary\b|\bwarships?\b|\btroops\b|\bdrones?\b"),
+    ("GEO", "World politics", r"\bukraine\b|\bhormuz\b|\bmid(?:dle )?east\b|\bgaza\b|\bsyria\b|\byemen\b|\bhavana\b|\bhong kong\b|\bkyiv\b|\brussian?\b|\biran(?:ian)?\b|\bisraeli?\b|\bchin(?:a|ese)\b|\bbeijing\b|\btaiwan\b"
                               r"|\bnorth korea\b|\bhouthis?\b|\bhezbollah\b|\bsaudi\b|\briyadh\b|\bnato\b|\bvenezuela\b|\bcuba\b"),
-    ("POL", "Politics", r"\belections?\b|\bcongress\b|\bsenat(?:e|ors?)\b|\bwhite house\b|\btrump\b|\bpresident\b|\bprime minister\b|\bparliament\b|\bshutdown\b"),
-    ("ENR", "Energy", r"\boil\b|\bcrude\b|\bopec\b|\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgasoline\b|\benergy\b|\bbrent\b|\bwti\b"),
-    ("PRCM", "Gold and metals", r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\bplatinum\b|\bpalladium\b|\brare earths?\b"),
-    ("TECH", "Tech", r"\bAI\b|\bartificial intelligence\b|\bsemiconductors?\b|\bchip(?:s|makers?)?\b|\bbig tech\b|\bsoftware\b|\bcloud\b|\bcyber\w*\b"),
+    ("POL", "Politics", r"\belections?\b|\bbudget\b|\bregulat(?:ors?|ions?)\b|\bantitrust\b|\bsupreme court\b|\btax(?:es)?\b|\bcongress\b|\bsenat(?:e|ors?)\b|\bwhite house\b|\btrump\b|\bpresident\b|\bprime minister\b|\bparliament\b|\bshutdown\b"),
+    ("ENR", "Energy", r"(?<!palm )(?<!olive )\boil\b|\bdiesel\b|\brefiner(?:y|ies|s)\b|\belectricity\b|\bpower (?:grid|prices|demand|plants?)\b|\bcoal\b|\buranium\b|\bnuclear (?:power|plants?|reactors?)\b|\bcrude\b|\bopec\b|\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgasoline\b|\benergy\b|\bbrent\b|\bwti\b"),
+    ("PRCM", "Gold and metals", r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\bplatinum\b|\bpalladium\b|\balumin(?:i)?um\b|\brare earths?\b"),
+    ("AGR", "Crops and food", r"\bwheat\b|\bcorn\b|\bsoybeans?\b|\bcoffee\b|\bcocoa\b|\bsugar\b|\bgrains?\b|\bcattle\b|\bcrops?\b|\bpalm oil\b|\bfood prices\b"),
+    ("FX", "Currencies", r"(?<!-)\bdollar\b(?! (?:general|tree)|-)|\byen\b|\beuro\b|\byuan\b|\brenminbi\b|\bsterling\b|\brupee\b|\bpeso\b|\bforex\b|\bcurrenc(?:y|ies)\b"),
+    ("SHIP", "Shipping and transport", r"\bshipping\b|\btankers?\b|\bfreight\b|\bsupply chains?\b|\bred sea\b|\bsuez\b|\bairlines?\b|\bairspace\b|\bseafarers\b"),
+    ("WX", "Storms and disasters", r"\bhurricanes?\b|\bearthquakes?\b|\bstorms?\b|\bnor.?easters?\b|\bwildfires?\b|\bfloods?\b|\bdrought\b|\bblackouts?\b"),
+    ("HLTH", "Health and drugs", r"\bfda\b|\bdrugmakers?\b|\bvaccines?\b|\bpharma\w*\b|\boutbreaks?\b|\bpandemic\b|\bweight-loss drugs?\b"),
+    ("PROP", "Housing and property", r"\bhome (?:sales|prices)\b|\bhousing\b|\bmortgages?\b|\breal estate\b|\bhomebuilders?\b"),
+    ("TECH", "Tech", r"\bAI\b|\bartificial intelligence\b|\bsemiconductors?\b|\bchip(?:s|makers?)?\b|\bbig tech\b|\bsoftware\b|\bcloud\b|\bcyber\w*\b|\bhack(?:s|ed|ers?)?\b|\bdata (?:cent(?:er|re)s?|breach)\b|\bopenai\b"),
     ("BNK", "Banks", r"\bbanks?\b(?! of (?:england|japan|canada|korea|israel))|\bbanking\b|\blenders?\b"),
-    ("BND", "Bonds", r"\byields?\b|\btreasur(?:y|ies)\b|\bbonds?\b"),
+    ("BND", "Bonds", r"\byields?\b|\bcredit rating\b|\bprivate credit\b|\bdebt\b|\btreasur(?:y|ies)\b|\bbonds?\b"),
     ("CRPT", "Crypto", r"\bbitcoin\b|\bcrypto\w*\b|\bethereum\b|\bstablecoins?\b"),
     ("EAR", "Company results", r"\bearnings\b|\bguidance\b|\bquarterly (?:results|profit|sales)\b|\bprofit warning\b"),
-    ("IDX", "Stock market", r"\bS&P\s*500\b|\bnasdaq\b|\bdow\b|\bwall street\b|\bstock market\b|\bstock futures\b"),
-    ("CORP", "Company news", r"\bceo\b|\bshares\b|\bbuybacks?\b|\bmerger\b|\bacqui(?:re[sd]?|sition)\b|\bipo\b|\brevenue\b"),
+    ("IDX", "Stock market", r"\bS&P\s*500\b|\bnasdaq\b|\bdow\b|\bwall street\b|\bstock market\b|\bstocks\b|\bequities\b|\bftse\b|\bnikkei\b|\bdax\b|\bhang seng\b|\bstock futures\b"),
+    ("CORP", "Company news", r"\bceo\b|\btakeovers?\b|\bbuyouts?\b|\bstake\b|\blayoffs?\b|\bjob cuts\b|\brecalls?\b|\bbankruptcy\b|\bprofits?\b|\bshares\b|\bbuybacks?\b|\bmerger\b|\bacqui(?:re[sd]?|sition)\b|\bipo\b|\brevenue\b"),
 ]
 TAG_NAMES = {**{code: name for code, name, _ in TAG_RULES}, "OTH": "Other"}
 TAG_RULES = [(code, re.compile(rx, re.IGNORECASE)) for code, _, rx in TAG_RULES]
@@ -1602,28 +1720,34 @@ _STOP = set("a an the and or of to in on for at as is are be by with from after 
             "markets news today week".split())
 
 
+@remember
 def _title_words(title):
     words = re.findall(r"[a-z0-9][a-z0-9.%&]*", title.lower().replace("'s", ""))
     words = (w.rstrip(".") for w in words)
-    return {w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w not in _STOP}
+    return frozenset(w[:-1] if len(w) > 3 and w.endswith("s") else w for w in words if w not in _STOP)
 
 
 def group_stories(items):
     """Group headlines about the same event. Returns lists of items, each with
     the newest story first. `items` must be sorted newest first."""
-    groups = []
+    groups, by_word = [], {}            # by_word: word -> numbers of the groups whose lead has it
     for it in items:
         words = _title_words(it["title"])
+        shared = {}
+        for w in words:
+            for n in by_word.get(w, ()):
+                shared[n] = shared.get(n, 0) + 1
         home = None
-        for g in groups:
-            lead, lead_words = g[0]
+        for n in sorted(n for n, count in shared.items() if count >= 3):
+            lead, lead_words = groups[n][0]
             if lead["ts"] and it["ts"] and lead["ts"] - it["ts"] > 36 * 3600:
                 continue
-            shared = len(words & lead_words)
-            if shared >= 3 and shared / min(len(words), len(lead_words)) >= 0.6:
-                home = g
+            if shared[n] / min(len(words), len(lead_words)) >= 0.6:
+                home = groups[n]
                 break
         if home is None:
+            for w in words:
+                by_word.setdefault(w, []).append(len(groups))
             groups.append([(it, words)])
         else:
             home.append((it, words))
@@ -1639,11 +1763,14 @@ def story_sources(group):
     return list(out.values())
 
 
+@remember
+def _topics_in(text):
+    return tuple(t for t, rx in TAG_RULES if rx.search(text))
+
+
 def topic_tags(it):
     """Topic codes, headline matches first; the blurb only fills a gap."""
-    tags = [t for t, rx in TAG_RULES if rx.search(it["title"])]
-    if not tags:
-        tags = [t for t, rx in TAG_RULES if rx.search(it["summary"])][:1]
+    tags = list(_topics_in(it["title"]) or _topics_in(it["summary"])[:1])
     if it["tickers"] and not tags:
         tags = ["CORP"]
     return tags or ["OTH"]
@@ -1658,16 +1785,22 @@ def clean_assets(raw, tickers):
     return dict(sorted(out.items(), key=lambda kv: -abs(kv[1]))[:3])
 
 
-def rule_impact(it, n_sources):
-    blob = it["title"] + " " + it["summary"]
-    # The headline counts fully; a term only found in the blurb counts for half.
+@remember
+def _impact_hits(title, summary):
+    """(points, reason) for each rule that matches, strongest first. The headline counts
+    fully; a term only found in the blurb counts for half."""
     hits = []
     for points, rx, why in IMPACT_RULES:
-        if rx.search(it["title"]):
+        if rx.search(title):
             hits.append((points, why))
-        elif rx.search(it["summary"]):
+        elif rx.search(summary):
             hits.append((points / 2, why))
-    hits.sort(key=lambda h: -h[0])
+    return sorted(hits, key=lambda h: -h[0])
+
+
+def rule_impact(it, n_sources):
+    blob = it["title"] + " " + it["summary"]
+    hits = _impact_hits(it["title"], it["summary"])
     score = 8 + sum(p / 2 ** i for i, (p, _) in enumerate(hits[:3]))
     why = hits[0][1] if hits else "No big market topic found in this headline."
     big = [t for t in it["tickers"] if t in HEAVYWEIGHTS]
@@ -3384,8 +3517,8 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 let DATA = {items:[], updated:null, errors:[], categories:[]};
 /* Feed views and the tags each one shows. "Top" and "All" are special. */
-const VIEWS = {Macro:['FED','CBX','MAC','TRF','GEO','WAR','POL','BND'],
-  Equities:['TECH','BNK','EAR','CORP','IDX'], Energy:['ENR']};
+const VIEWS = {Macro:['FED','CBX','MAC','TRF','GEO','WAR','POL','BND','FX','SHIP','WX'],
+  Equities:['TECH','BNK','EAR','CORP','IDX','HLTH','PROP'], Energy:['ENR']};
 let activeCat = 'All';        // newest first, like a news wire
 let query = "";
 const store = {get:k=>{ try{ return localStorage.getItem(k); }catch(e){ return null; } }, set:(k,v)=>{ try{ localStorage.setItem(k,v); }catch(e){} saved(k); },

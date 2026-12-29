@@ -5,8 +5,10 @@ for market impact, says why in plain English, and writes a short daily digest.
 Single Python file, **zero dependencies** (stdlib only). No API keys required.
 
 It pulls free public RSS feeds (CNBC, MarketWatch, Yahoo Finance, Investing.com
-and the Federal Reserve) and groups headlines about the same event. Natural gas, metals and
-crop news comes from Google News searches of big publishers, checked every 10 minutes.
+and the Federal Reserve) and groups headlines about the same event. For everything else that
+can move markets (energy, metals, crops, currencies, war, politics, trade, deals, crypto, health,
+housing, shipping, disasters) it adds feeds from Bloomberg, WSJ, FT and others, plus Google News
+searches of big publishers. From those, only headlines that match a market topic are kept.
 
 ## Run locally
 
@@ -111,7 +113,8 @@ visits. **Each autumn, add the next year's dates** to `OFFICIAL_2027`, `FED_DECI
 Edit the top of `market_news.py`:
 
 - `FEEDS` — add/remove RSS sources
-- `TOPIC_FEEDS`, `TOPIC_SITES` — Google News topics and the publishers to use
+- `WIDE_FEEDS` — more feeds, filtered to market topics
+- `TOPIC_SEARCHES`, `TOPIC_SITES` — Google News searches and the publishers to use
 - `HOT_TERMS` — tune which headlines get flagged
 - `REFRESH_FAST` / `REFRESH_SLOW` — how often feeds are re-pulled
 - `IMPACT_RULES`, `TAG_RULES` — tune the scores and tags
