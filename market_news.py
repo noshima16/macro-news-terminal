@@ -111,7 +111,7 @@ WIDE_FEEDS = [
     ("SeekingAlpha", "https://seekingalpha.com/market_currents.xml"),
     # Specialists, one topic each
     ("HousingWire", "https://www.housingwire.com/feed/"), ("Farm Progress", "https://www.farmprogress.com/rss.xml"),
-    ("Rigzone", "https://www.rigzone.com/news/rss/rigzone_latest.aspx"), ("Mining.com", "https://www.mining.com/feed/"),
+    ("Natural Gas Intel", "https://naturalgasintel.com/feed/"), ("Mining.com", "https://www.mining.com/feed/"),
     ("STAT News", "https://www.statnews.com/feed/"), ("Utility Dive", "https://www.utilitydive.com/feeds/news/"),
     ("FreightWaves", "https://www.freightwaves.com/news/feed"),
 ]
@@ -122,7 +122,8 @@ OFFICIAL_FEEDS = [
     ("White House", "https://www.whitehouse.gov/news/feed/", "POL", r"\bfact sheet\b|\bexecutive order\b"),
     ("BEA", "https://apps.bea.gov/rss/rss.xml", "MAC", ""),             # GDP, incomes, spending
     ("US Trade Rep", "https://ustr.gov/rss.xml", "TRF", ""),
-    ("FDA", "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml", "HLTH", ""),
+    # fda.gov refuses the hosted server, so new FDA approvals come from Drugs.com
+    ("Drugs.com", "https://www.drugs.com/feeds/new_drug_approvals.xml", "HLTH", ""),
     ("SEC", "https://www.sec.gov/news/pressreleases.rss", "POL", ""),
     ("Bank of England", "https://www.bankofengland.co.uk/rss/news", "CBX", _BANK),
     ("Bank of Japan", "https://www.boj.or.jp/en/rss/whatsnew.xml", "CBX", _BANK + r"|\bsummary of opinions\b|\btankan\b"),
