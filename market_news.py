@@ -125,7 +125,7 @@ TOPIC_SEARCHES = [
     ("health",  '(FDA OR drugmaker OR vaccine OR outbreak OR hurricane OR earthquake)'),
 ]
 TOPIC_SITES = ("reuters.com", "bloomberg.com", "wsj.com", "cnbc.com", "marketwatch.com", "ft.com")
-TOPIC_REFRESH_SECONDS = 1800    # each search, one per refresh: about 16 requests an hour
+TOPIC_REFRESH_SECONDS = 1800    # each search, evenly spread: one request about every 4 minutes
 TOPIC_MAX = 30                  # newest stories kept per search
 EXTRA_KEEP_SECONDS = 48 * 3600  # older stories from both lists are dropped
 # Price pages and opinion pieces that are listed as if they were news, like
@@ -612,6 +612,7 @@ def topic_news(errors):
                 _topics["items"][topic] = search_topic(query)
                 _topics["due"][topic] = time.time() + TOPIC_REFRESH_SECONDS
                 _topics["fails"] = 0
+                _topics["next"] = time.time() + TOPIC_REFRESH_SECONDS / len(TOPIC_SEARCHES)
         except Exception as e:
             _topics["fails"] += 1
             asked = e.headers.get("Retry-After") if isinstance(e, urllib.error.HTTPError) else None
