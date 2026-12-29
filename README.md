@@ -5,7 +5,8 @@ for market impact, says why in plain English, and writes a short daily digest.
 Single Python file, **zero dependencies** (stdlib only). No API keys required.
 
 It pulls free public RSS feeds (CNBC, MarketWatch, Yahoo Finance, Investing.com
-and the Federal Reserve) and groups headlines about the same event.
+and the Federal Reserve) and groups headlines about the same event. Natural gas, metals and
+crop news comes from Google News searches of big publishers, checked every 10 minutes.
 
 ## Run locally
 
@@ -51,7 +52,8 @@ the app's own data; the AI only writes the explanations. Photos are free-to-use 
 Wikimedia Commons, with credit.
 
 "What moved" shows sigma (σ): today's move divided by that market's normal daily move over
-3 months. Around 1 is normal, 2 or more is a big day.
+3 months. Around 1 is normal, 2 or more is a big day. For futures, both days use the same
+contract month, so a switch to the next month does not look like a move.
 
 ### Where the Outlook numbers come from
 
@@ -109,6 +111,7 @@ visits. **Each autumn, add the next year's dates** to `OFFICIAL_2027`, `FED_DECI
 Edit the top of `market_news.py`:
 
 - `FEEDS` — add/remove RSS sources
+- `TOPIC_FEEDS`, `TOPIC_SITES` — Google News topics and the publishers to use
 - `HOT_TERMS` — tune which headlines get flagged
 - `REFRESH_FAST` / `REFRESH_SLOW` — how often feeds are re-pulled
 - `IMPACT_RULES`, `TAG_RULES` — tune the scores and tags

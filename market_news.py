@@ -86,6 +86,22 @@ FEEDS = [
     ("Investing Stocks",  "https://www.investing.com/rss/news_25.rss",                                            "Finance"),
 ]
 
+# Commodity news, which the feeds above hardly cover: Google News searches limited to
+# big publishers.  Each: (topic, search words, words the headline itself must have)
+TOPIC_FEEDS = [
+    ("gas",    '("natural gas" OR natgas OR "Henry Hub") (futures OR prices OR storage)',
+               r"\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgas (?:prices|futures|storage)\b"),
+    ("metals", "(gold OR silver OR copper) (prices OR futures)",
+               r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\balumin(?:i)?um\b|\bplatinum\b|\bpalladium\b"),
+    ("crops",  "(wheat OR corn OR soybeans OR coffee OR cocoa) (prices OR futures)",
+               r"\bwheat\b|\bcorn\b|\bsoybeans?\b|\bcoffee\b|\bcocoa\b|\bgrains?\b"),
+]
+# Price pages that Google lists as if they were news, like "NGU27 | Natural Gas Sep 2027 Overview".
+QUOTE_PAGE_RE = re.compile(r"\s\|\s|\bhistorical prices\b|\bstock price\b", re.IGNORECASE)
+TOPIC_SITES = ("reuters.com", "bloomberg.com", "wsj.com", "cnbc.com", "marketwatch.com")
+TOPIC_REFRESH_SECONDS = 600     # slower than the feeds, so Google has no reason to block us
+TOPIC_KEEP_SECONDS = 48 * 3600  # how long stories stay if Google stops answering
+
 # Terms that flag an item as especially relevant to NASDAQ / S&P 500 macro.
 HOT_TERMS = [
     r"\bS&P\s*500\b", r"\bS&P500\b", r"\bSPX\b", r"\bnasdaq\b", r"\bndx\b",
@@ -433,7 +449,7 @@ def is_advice_column(title):
     return bool(ADVICE_RE.search(title)) and not tag_tickers(title)
 
 
-def fetch_feed(name, url, category):
+def fetch_feed(name, url, category, limit=MAX_ITEMS_PER_FEED):
     items = []
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT,
                                                "Accept": "application/rss+xml, application/xml, text/xml, */*"})
@@ -447,7 +463,7 @@ def fetch_feed(name, url, category):
         if strip_ns(el.tag) in ("item", "entry"):
             entries.append(el)
 
-    for entry in entries[:MAX_ITEMS_PER_FEED]:
+    for entry in entries[:limit]:
         title = link = summary = date_s = ""
         for child in entry:
             tag = strip_ns(child.tag)
@@ -486,6 +502,47 @@ def fetch_feed(name, url, category):
     return items
 
 
+FAILS_SHOWN = 3                 # one missed try, common right after a start, is not worth a warning
+_topics = {"items": {}, "fails": 0, "next": 0.0}
+
+
+def fetch_topic(topic, query, title_rx):
+    """Recent stories on one topic from Google News, credited to their real publisher."""
+    sites = " OR ".join("site:" + s for s in TOPIC_SITES)
+    url = ("https://news.google.com/rss/search?hl=en-US&gl=US&ceid=US:en&q="
+           + urllib.parse.quote(f"{query} ({sites}) when:1d"))
+    out = []
+    for it in fetch_feed("Google News", url, "Markets", limit=100):
+        title, _, source = it["title"].rpartition(" - ")        # "Headline - Publisher"
+        if not re.search(title_rx, title, re.IGNORECASE) or QUOTE_PAGE_RE.search(title):
+            continue
+        # The blurb only repeats the headline, so leave it out.
+        out.append({**it, "title": title, "source": source.replace(".com", ""), "summary": "",
+                    "tickers": tag_tickers(title), "tone": score_tone(title),
+                    "hot": bool(HOT_RE.search(title)), "market": True})
+    return out
+
+
+def topic_news():
+    """Stories for TOPIC_FEEDS. Asks Google only now and then, and less often after a
+    refusal; until it answers again, the last stories stay."""
+    if time.time() >= _topics["next"]:
+        wait = TOPIC_REFRESH_SECONDS
+        try:
+            for topic, query, title_rx in TOPIC_FEEDS:
+                _topics["items"][topic] = fetch_topic(topic, query, title_rx)
+            _topics["fails"] = 0
+        except Exception as e:
+            _topics["fails"] += 1
+            asked = e.headers.get("Retry-After") if isinstance(e, urllib.error.HTTPError) else None
+            wait = max(int(asked) if asked and asked.isdigit() else 0,
+                       min(7200, wait * 2 ** (_topics["fails"] - 1)))
+            print(f"Google News: {type(e).__name__} {getattr(e, 'code', '')}".strip())
+        _topics["next"] = time.time() + wait
+    oldest = time.time() - TOPIC_KEEP_SECONDS
+    return [dict(it) for items in _topics["items"].values() for it in items if it["ts"] > oldest]
+
+
 def _finnhub_items(rows, category="Markets", source="Finnhub"):
     out = []
     for a in rows:
@@ -513,7 +570,6 @@ def _finnhub_items(rows, category="Markets", source="Finnhub"):
     return out
 
 
-FINNHUB_FAILS_SHOWN = 3         # one missed try, common right after a start, is not worth a warning
 _finnhub = {"items": [], "fails": 0}
 
 
@@ -553,6 +609,10 @@ def fetch_symbol_news(symbol):
     return with_impacts(sorted(items, key=lambda x: x["ts"], reverse=True))
 
 
+def title_key(title):
+    return re.sub(r"[^a-z0-9]", "", title.lower())[:80]
+
+
 def refresh():
     all_items = []
     errors = []
@@ -572,15 +632,21 @@ def refresh():
             _finnhub["fails"] += 1              # keep its last stories meanwhile
             problem = f"Finnhub: {type(e).__name__} {getattr(e, 'code', '')}".strip()
             print(problem)
-            if _finnhub["fails"] >= FINNHUB_FAILS_SHOWN:
+            if _finnhub["fails"] >= FAILS_SHOWN:
                 errors.append(problem)
         all_items.extend(dict(it) for it in _finnhub["items"])
+
+    # Another feed's copy of a story links to the article itself, so it wins.
+    known = {title_key(it["title"]) for it in all_items}
+    all_items.extend(it for it in topic_news() if title_key(it["title"]) not in known)
+    if _topics["fails"] >= FAILS_SHOWN:
+        errors.append("Google News: not answering")
 
     # Dedupe by normalized title (keep newest). The dropped copies are remembered
     # in "dups" so the story can still list every publisher that ran it.
     seen = {}
     for it in all_items:
-        key = re.sub(r"[^a-z0-9]", "", it["title"].lower())[:80]
+        key = title_key(it["title"])
         old = seen.get(key)
         if old is None:
             it["dups"] = []
@@ -636,8 +702,8 @@ def background_refresher():
             print("refresh error:", e)
 
 
-def daily_closes(symbol):
-    """One close per trading day for the last 3 months, oldest first."""
+def _yahoo_days(symbol):
+    """(info about the market, {day: close}) for the last 3 months."""
     url = ("https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(symbol)
            + "?range=3mo&interval=1d")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
@@ -654,6 +720,55 @@ def daily_closes(symbol):
     ts, price = meta.get("regularMarketTime"), meta.get("regularMarketPrice")
     if ts and price and not symbol.endswith("=F"):
         closes.setdefault(day_of(ts), price)
+    return meta, closes
+
+
+MONTH_CODES = "FGHJKMNQUVXZ"        # January to December, as used in futures symbols
+MONTH_NAME_RE = re.compile(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b[ -]?(\d\d)?")
+
+
+def contract_symbols(symbol, meta, today):
+    """The contract month(s) that 'NG=F' may stand for now, like NGG27.NYM. Yahoo names
+    the month ("Natural Gas Feb 27") for most markets; for the rest, try the next few."""
+    found = MONTH_NAME_RE.search(meta.get("shortName") or "")
+    if found:
+        month = datetime.strptime(found.group(1), "%b").month
+        year = 2000 + int(found.group(2)) if found.group(2) else today.year + (month < today.month)
+        months = [(year, month)]
+    else:
+        months = [(today.year + (today.month - 1 + n) // 12, (today.month - 1 + n) % 12 + 1) for n in range(1, 5)]
+    return [f"{symbol[:-2]}{MONTH_CODES[month - 1]}{year % 100:02d}.{meta.get('exchangeName')}"
+            for year, month in months]
+
+
+def same_contract(symbol, meta, closes):
+    """Yahoo's 'NG=F' jumps to the next month's contract when one runs out, and the price
+    gap between the two looks like a big move. Shift the days before the last one, so that
+    the last move is the current contract's own."""
+    if len(closes) < 2:
+        return closes
+    before, last = sorted(closes)[-2:]
+    best = None
+    for name in contract_symbols(symbol, meta, et_now()):
+        try:
+            own = _yahoo_days(name)[1]
+        except Exception:
+            continue                    # that month does not exist, or Yahoo did not answer
+        if own.get(before) and own.get(last):
+            off = abs(own[last] / closes[last] - 1)
+            if off < 0.005 and (best is None or off < best[0]):     # else it is another contract
+                best = (off, own[before] / closes[before])
+    if best is None:
+        print("contract month not found:", symbol)
+        return closes
+    return {day: close if day == last else close * best[1] for day, close in closes.items()}
+
+
+def daily_closes(symbol):
+    """One close per trading day for the last 3 months, oldest first."""
+    meta, closes = _yahoo_days(symbol)
+    if symbol.endswith("=F"):
+        closes = same_contract(symbol, meta, closes)
     return [closes[day] for day in sorted(closes)]
 
 
@@ -1295,6 +1410,8 @@ IMPACT_RULES = [
      "This is about whether the whole economy is growing or shrinking."),
     (30, r"\bmissiles?\b|\bairstrikes?\b|\binvasion\b|\bceasefire\b|\bopec\b|\bstrait of hormuz\b",
      "Conflict or oil supply news can quickly change oil prices and mood."),
+    (30, r"\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b",
+     "Natural gas news can move gas prices and energy stocks."),
     (28, r"\bdefault\b|\bbank (?:failure|run|collapse)\b|\bbailout\b|\bgovernment shutdown\b|\bdebt ceiling\b",
      "Money-system trouble can spread to the whole market."),
     (24, r"\bfed(?:eral reserve)?\b|\bfomc\b|\bpowell\b|\becb\b|\bbank of japan\b",
@@ -1330,7 +1447,7 @@ TAG_RULES = [
     ("GEO", "World politics", r"\bukraine\b|\bkyiv\b|\brussian?\b|\biran(?:ian)?\b|\bisraeli?\b|\bchin(?:a|ese)\b|\bbeijing\b|\btaiwan\b"
                               r"|\bnorth korea\b|\bhouthis?\b|\bhezbollah\b|\bsaudi\b|\briyadh\b|\bnato\b|\bvenezuela\b|\bcuba\b"),
     ("POL", "Politics", r"\belections?\b|\bcongress\b|\bsenat(?:e|ors?)\b|\bwhite house\b|\btrump\b|\bpresident\b|\bprime minister\b|\bparliament\b|\bshutdown\b"),
-    ("ENR", "Energy", r"\boil\b|\bcrude\b|\bopec\b|\bnatural gas\b|\bgasoline\b|\benergy\b|\bbrent\b|\bwti\b"),
+    ("ENR", "Energy", r"\boil\b|\bcrude\b|\bopec\b|\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgasoline\b|\benergy\b|\bbrent\b|\bwti\b"),
     ("PRCM", "Gold and metals", r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\bplatinum\b|\bpalladium\b|\brare earths?\b"),
     ("TECH", "Tech", r"\bAI\b|\bartificial intelligence\b|\bsemiconductors?\b|\bchip(?:s|makers?)?\b|\bbig tech\b|\bsoftware\b|\bcloud\b|\bcyber\w*\b"),
     ("BNK", "Banks", r"\bbanks?\b(?! of (?:england|japan|canada|korea|israel))|\bbanking\b|\blenders?\b"),
@@ -2143,7 +2260,6 @@ EXPECTED = [("S&P 500", "^VIX", "%"), ("Nasdaq 100", "^VXN", "%"), ("US 10Y yiel
             ("Gold", "^GVZ", "%"), ("Crude oil", "^OVX", "%")]
 # The market each expected move is about, to compare with its last real move.
 EXPECTED_MARKET = {"S&P 500": "^GSPC", "Nasdaq 100": "^NDX", "US 10Y yield": "^TNX", "Gold": "GC=F", "Crude oil": "CL=F"}
-MONTH_CODES = "FGHJKMNQUVXZ"
 _outlook_numbers = {"expected": [], "rates": None}
 
 
