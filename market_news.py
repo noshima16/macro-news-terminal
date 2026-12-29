@@ -107,9 +107,28 @@ WIDE_FEEDS = [
     ("Investing Indicators", "https://www.investing.com/rss/news_95.rss"),
     ("Investing Crypto", "https://www.investing.com/rss/news_301.rss"),
     ("OilPrice", "https://oilprice.com/rss/main"), ("gCaptain", "https://gcaptain.com/feed/"),
-    ("ForexLive", "https://www.forexlive.com/feed/news"), ("ECB", "https://www.ecb.europa.eu/rss/press.html"),
+    ("ForexLive", "https://www.forexlive.com/feed/news"),
     ("SeekingAlpha", "https://seekingalpha.com/market_currents.xml"),
+    # Specialists, one topic each
+    ("HousingWire", "https://www.housingwire.com/feed/"), ("Farm Progress", "https://www.farmprogress.com/rss.xml"),
+    ("Rigzone", "https://www.rigzone.com/news/rss/rigzone_latest.aspx"), ("Mining.com", "https://www.mining.com/feed/"),
+    ("STAT News", "https://www.statnews.com/feed/"), ("Utility Dive", "https://www.utilitydive.com/feeds/news/"),
+    ("FreightWaves", "https://www.freightwaves.com/news/feed"),
 ]
+# Straight from the source: governments and central banks.  They post little and in dry words,
+# so each has its own topic tag and rule: (name, url, tag, words a headline needs or "" for all)
+_BANK = r"\bmonetary policy\b|\bbank rate\b|\binterest rate (?:decision|statement)|\bfinancial stability\b|\binflation\b|\bspeech\b"
+OFFICIAL_FEEDS = [
+    ("White House", "https://www.whitehouse.gov/news/feed/", "POL", r"\bfact sheet\b|\bexecutive order\b"),
+    ("BEA", "https://apps.bea.gov/rss/rss.xml", "MAC", ""),             # GDP, incomes, spending
+    ("US Trade Rep", "https://ustr.gov/rss.xml", "TRF", ""),
+    ("FDA", "https://www.fda.gov/about-fda/contact-fda/stay-informed/rss-feeds/press-releases/rss.xml", "HLTH", ""),
+    ("SEC", "https://www.sec.gov/news/pressreleases.rss", "POL", ""),
+    ("Bank of England", "https://www.bankofengland.co.uk/rss/news", "CBX", _BANK),
+    ("Bank of Japan", "https://www.boj.or.jp/en/rss/whatsnew.xml", "CBX", _BANK + r"|\bsummary of opinions\b|\btankan\b"),
+    ("ECB", "https://www.ecb.europa.eu/rss/press.html", "CBX", _BANK),
+]
+OFFICIAL_KEEP_SECONDS = 7 * 86400
 WIDE_REFRESH_SECONDS = 300
 
 # Google News searches of big publishers, for topics the feeds cover thinly.  Google refuses
@@ -136,7 +155,7 @@ NOT_NEWS_RE = re.compile(r"\s\|\s|\bhistorical prices\b|\bstock price\b|\bmoneyi
 HOT_TERMS = [
     r"\bS&P\s*500\b", r"\bS&P500\b", r"\bSPX\b", r"\bnasdaq\b", r"\bndx\b",
     r"\bdow\b", r"\bfed(eral reserve)?\b", r"\bfomc\b", r"\bpowell\b",
-    r"\binflation\b", r"\bcpi\b", r"\bpce\b", r"\bppi\b", r"\bjobs report\b",
+    r"\binflation\b", r"\bcpi\b", r"\bpce\b", r"(?<!sonar )\bppi\b", r"\bjobs report\b",
     r"\bnonfarm\b", r"\bpayrolls?\b", r"\brate (cut|hike|decision)\b",
     r"\binterest rates?\b", r"\bgdp\b", r"\brecession\b", r"\byields?\b",
     r"\btreasur(y|ies)\b", r"\bunemployment\b", r"\bbond\b", r"\bearnings\b",
@@ -565,16 +584,26 @@ def calmer(it):
     return {**it, "hot": it["hot"] and bool(SHOCK_RE.search(it["title"]))}
 
 
+def official_items(items, tag, words):
+    """An official feed's stories, tagged with its topic."""
+    return [{**calmer(it), "topic": tag} for it in items
+            if not words or re.search(words, it["title"], re.IGNORECASE) or moves_markets(it["title"])]
+
+
 def wide_news(errors):
-    """Stories from WIDE_FEEDS. A feed that does not answer keeps its last stories."""
-    due = [(n, u) for n, u in WIDE_FEEDS if time.time() >= _wide.get(n, {}).get("next", 0)]
+    """Stories from WIDE_FEEDS and OFFICIAL_FEEDS. A feed that does not answer keeps its last ones."""
+    official = {n: (tag, words) for n, _, tag, words in OFFICIAL_FEEDS}
+    feeds = WIDE_FEEDS + [(n, u) for n, u, _, _ in OFFICIAL_FEEDS]
+    due = [(n, u) for n, u in feeds if time.time() >= _wide.get(n, {}).get("next", 0)]
     if due:
         with ThreadPoolExecutor(max_workers=8) as ex:
             jobs = [(n, ex.submit(fetch_feed, n, u, "Markets")) for n, u in due]
         for name, job in jobs:
             feed = _wide.setdefault(name, {"items": [], "fails": 0, "next": 0})
             try:
-                feed["items"] = [calmer(it) for it in job.result() if moves_markets(it["title"])]
+                got = job.result()
+                feed["items"] = (official_items(got, *official[name]) if name in official
+                                 else [calmer(it) for it in got if moves_markets(it["title"])])
                 feed["fails"] = 0
             except Exception as e:
                 feed["fails"] += 1
@@ -718,10 +747,11 @@ def refresh():
         all_items.extend(dict(it) for it in _finnhub["items"])
 
     # A feed's copy of a story links to the article itself, so it wins from Google's.
-    oldest = time.time() - EXTRA_KEEP_SECONDS
+    now = time.time()
+    fresh = lambda it: now - it["ts"] < (OFFICIAL_KEEP_SECONDS if it.get("topic") else EXTRA_KEEP_SECONDS)
     for extra in (wide_news(errors), topic_news(errors)):
         known = {title_key(it["title"]) for it in all_items}
-        all_items.extend(dict(it) for it in extra if it["ts"] > oldest and title_key(it["title"]) not in known)
+        all_items.extend(dict(it) for it in extra if fresh(it) and title_key(it["title"]) not in known)
 
     # Dedupe by normalized title (keep newest). The dropped copies are remembered
     # in "dups" so the story can still list every publisher that ran it.
@@ -1481,7 +1511,7 @@ IMPACT_RULES = [
     (45, r"\brate (?:cut|hike|decision)s?\b|\b(?:cuts?|raises?|hikes?|holds?|lowers?) (?:interest )?rates\b"
          r"|\bfomc (?:statement|decision|minutes)\b",
      "Interest rate news moves almost every stock."),
-    (38, r"\bcpi\b|\bpce\b|\bppi\b|\binflation\b",
+    (38, r"\bcpi\b|\bpce\b|(?<!sonar )\bppi\b|\binflation\b",
      "Prices rising faster or slower changes what the Fed does next."),
     (36, r"\bnonfarm\b|\bpayrolls?\b|\bjobs report\b|\bunemployment\b|\bjobless claims\b",
      "Jobs data shows how healthy the economy is."),
@@ -1551,8 +1581,8 @@ FLUFF_RE = re.compile(r"\bstocks? to (?:buy|watch|own)\b|\bshould you\b|\bbetter
 # Topic tags: (code on the feed, plain name, words that trigger it).
 TAG_RULES = [
     ("FED", "Fed (US central bank)", r"\bfed(?:eral reserve)?\b|\bfomc\b|\bpowell\b"),
-    ("CBX", "Other central banks", r"\becb\b|\bpboc\b|\bcentral bankers?\b|\bcentral banks?\b|\bbank of (?:england|japan|canada|korea|israel)\b|\bboe\b|\bboj\b"),
-    ("MAC", "Economy", r"\binflation\b|\bpmi\b|\bmanufacturing\b|\bfactory (?:output|orders|activity)\b|\bcpi\b|\bpce\b|\bppi\b|\bgdp\b|\brecession\b|\bpayrolls?\b|\bnonfarm\b|\bjobs\b"
+    ("CBX", "Other central banks", r"\becb\b|\bpboc\b|\bmonetary policy\b|\bcentral bankers?\b|\bcentral banks?\b|\bbank of (?:england|japan|canada|korea|israel)\b|\bboe\b|\bboj\b"),
+    ("MAC", "Economy", r"\binflation\b|\bpmi\b|\bmanufacturing\b|\bfactory (?:output|orders|activity)\b|\bcpi\b|\bpce\b|(?<!sonar )\bppi\b|\bgdp\b|\brecession\b|\bpayrolls?\b|\bnonfarm\b|\bjobs\b"
                        r"|\bunemployment\b|\bjobless\b|\bconsumer (?:spending|confidence|sentiment)\b|\bretail sales\b"
                        r"|\beconom(?:y|ic|ists?)\b|\binterest rates?\b|\brate (?:cut|hike|decision)s?\b"),
     ("TRF", "Trade and tariffs", r"\btariffs?\b|\btrade (?:war|deal|talks|truce|pact|optimism)\b|\bexport (?:ban|controls?|curbs?)\b|\bsanctions?\b"),
@@ -1560,14 +1590,14 @@ TAG_RULES = [
     ("GEO", "World politics", r"\bukraine\b|\bhormuz\b|\bmid(?:dle )?east\b|\bgaza\b|\bsyria\b|\byemen\b|\bhavana\b|\bhong kong\b|\bkyiv\b|\brussian?\b|\biran(?:ian)?\b|\bisraeli?\b|\bchin(?:a|ese)\b|\bbeijing\b|\btaiwan\b"
                               r"|\bnorth korea\b|\bhouthis?\b|\bhezbollah\b|\bsaudi\b|\briyadh\b|\bnato\b|\bvenezuela\b|\bcuba\b"),
     ("POL", "Politics", r"\belections?\b|\bbudget\b|\bregulat(?:ors?|ions?)\b|\bantitrust\b|\bsupreme court\b|\btax(?:es)?\b|\bcongress\b|\bsenat(?:e|ors?)\b|\bwhite house\b|\btrump\b|\bpresident\b|\bprime minister\b|\bparliament\b|\bshutdown\b"),
-    ("ENR", "Energy", r"(?<!palm )(?<!olive )\boil\b|\bdiesel\b|\brefiner(?:y|ies|s)\b|\belectricity\b|\bpower (?:grid|prices|demand|plants?)\b|\bcoal\b|\buranium\b|\bnuclear (?:power|plants?|reactors?)\b|\bcrude\b|\bopec\b|\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgasoline\b|\benergy\b|\bbrent\b|\bwti\b"),
-    ("PRCM", "Gold and metals", r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\bplatinum\b|\bpalladium\b|\balumin(?:i)?um\b|\brare earths?\b"),
-    ("AGR", "Crops and food", r"\bwheat\b|\bcorn\b|\bsoybeans?\b|\bcoffee\b|\bcocoa\b|\bsugar\b|\bgrains?\b|\bcattle\b|\bcrops?\b|\bpalm oil\b|\bfood prices\b"),
+    ("ENR", "Energy", r"(?<!palm )(?<!olive )\boil\b|\bdiesel\b|\bpower outages?\b|\b(?:electric|power) grids?\b|\butilit(?:y|ies)\b|\bsolar\b|\bwind (?:power|farms?)\b|\brefiner(?:y|ies|s)\b|\belectricity\b|\bpower (?:grid|prices|demand|plants?)\b|\bcoal\b|\buranium\b|\bnuclear (?:power|plants?|reactors?)\b|\bcrude\b|\bopec\b|\bnatural[- ]gas\b|\bnatgas\b|\bhenry hub\b|\blng\b|\bgasoline\b|\benergy\b|\bbrent\b|\bwti\b"),
+    ("PRCM", "Gold and metals", r"\bgold\b(?!man)|\bsilver\b|\bcopper\b|\bplatinum\b|\bpalladium\b|\blithium\b|\bnickel\b|\bcobalt\b|\bzinc\b|\biron ore\b|(?<!bitcoin )(?<!crypto )\bmin(?:ing|ers)\b|\balumin(?:i)?um\b|\brare earths?\b"),
+    ("AGR", "Crops and food", r"\bwheat\b|\bcorn\b|\bsoybeans?\b|\bcoffee\b|\bcocoa\b|\bsugar\b|\bgrains?\b|\bfarm(?:s|ers?|land)?\b|\bbiofuels?\b|\bfertili[sz]ers?\b|\bcattle\b|\bcrops?\b|\bpalm oil\b|\bfood prices\b"),
     ("FX", "Currencies", r"(?<!-)\bdollar\b(?! (?:general|tree)|-)|\byen\b|\beuro\b|\byuan\b|\brenminbi\b|\bsterling\b|\brupee\b|\bpeso\b|\bforex\b|\bcurrenc(?:y|ies)\b"),
-    ("SHIP", "Shipping and transport", r"\bshipping\b|\btankers?\b|\bfreight\b|\bsupply chains?\b|\bred sea\b|\bsuez\b|\bairlines?\b|\bairspace\b|\bseafarers\b"),
+    ("SHIP", "Shipping and transport", r"\bshipping\b|\btankers?\b|\bfreight\b|\btruckload\b|\btrucking\b|\bcargo\b|\brailroads?\b|\bsupply chains?\b|\bred sea\b|\bsuez\b|\bairlines?\b|\bairspace\b|\bseafarers\b"),
     ("WX", "Storms and disasters", r"\bhurricanes?\b|\bearthquakes?\b|\bstorms?\b|\bnor.?easters?\b|\bwildfires?\b|\bfloods?\b|\bdrought\b|\bblackouts?\b"),
-    ("HLTH", "Health and drugs", r"\bfda\b|\bdrugmakers?\b|\bvaccines?\b|\bpharma\w*\b|\boutbreaks?\b|\bpandemic\b|\bweight-loss drugs?\b"),
-    ("PROP", "Housing and property", r"\bhome (?:sales|prices)\b|\bhousing\b|\bmortgages?\b|\breal estate\b|\bhomebuilders?\b"),
+    ("HLTH", "Health and drugs", r"\bfda\b|\bdrugmakers?\b|\bvaccines?\b|\bdrugs?\b(?! (?:cartel|traffick|smuggl|lord|gang|boat))|\bclinical trials?\b|\bmedicare\b|\bbiotechs?\b|\bmeasles\b|\bflu\b|\bcancer\b|\bpharma\w*\b|\boutbreaks?\b|\bpandemic\b|\bweight-loss drugs?\b"),
+    ("PROP", "Housing and property", r"\bhome (?:sales|prices)\b|\bhousing\b|\bhome ?buyers?\b|\bmortgages?\b|\breal estate\b|\bhomebuilders?\b"),
     ("TECH", "Tech", r"\bAI\b|\bartificial intelligence\b|\bsemiconductors?\b|\bchip(?:s|makers?)?\b|\bbig tech\b|\bsoftware\b|\bcloud\b|\bcyber\w*\b|\bhack(?:s|ed|ers?)?\b|\bdata (?:cent(?:er|re)s?|breach)\b|\bopenai\b"),
     ("BNK", "Banks", r"\bbanks?\b(?! of (?:england|japan|canada|korea|israel))|\bbanking\b|\blenders?\b"),
     ("BND", "Bonds", r"\byields?\b|\bcredit rating\b|\bprivate credit\b|\bdebt\b|\btreasur(?:y|ies)\b|\bbonds?\b"),
@@ -1772,6 +1802,8 @@ def _topics_in(text):
 def topic_tags(it):
     """Topic codes, headline matches first; the blurb only fills a gap."""
     tags = list(_topics_in(it["title"]) or _topics_in(it["summary"])[:1])
+    if it.get("topic"):                     # from an official source on one topic
+        tags = [it["topic"]] + [t for t in tags if t != it["topic"]]
     if it["tickers"] and not tags:
         tags = ["CORP"]
     return tags or ["OTH"]

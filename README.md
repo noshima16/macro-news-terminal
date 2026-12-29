@@ -7,7 +7,8 @@ Single Python file, **zero dependencies** (stdlib only). No API keys required.
 It pulls free public RSS feeds (CNBC, MarketWatch, Yahoo Finance, Investing.com
 and the Federal Reserve) and groups headlines about the same event. For everything else that
 can move markets (energy, metals, crops, currencies, war, politics, trade, deals, crypto, health,
-housing, shipping, disasters) it adds feeds from Bloomberg, WSJ, FT and others, plus Google News
+housing, shipping, disasters) it adds feeds from Bloomberg, WSJ, FT, specialist sites,
+governments and central banks, plus Google News
 searches of big publishers. From those, only headlines that match a market topic are kept.
 
 ## Run locally
@@ -114,6 +115,7 @@ Edit the top of `market_news.py`:
 
 - `FEEDS` — add/remove RSS sources
 - `WIDE_FEEDS` — more feeds, filtered to market topics
+- `OFFICIAL_FEEDS` — governments and central banks, each with its own topic tag
 - `TOPIC_SEARCHES`, `TOPIC_SITES` — Google News searches and the publishers to use
 - `HOT_TERMS` — tune which headlines get flagged
 - `REFRESH_FAST` / `REFRESH_SLOW` — how often feeds are re-pulled
